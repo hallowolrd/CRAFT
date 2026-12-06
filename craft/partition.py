@@ -28,7 +28,7 @@ def _split_dirichlet_indices(
     alpha,
     rng,
     balance=True,
-    max_retry=200,
+    max_retry=50,
 ):
     """Partition data indices with a Dirichlet distribution for non-IID heterogeneity."""
     min_size = 0

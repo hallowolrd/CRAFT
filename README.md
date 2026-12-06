@@ -139,7 +139,7 @@ To run CRAFT directly through Flower, use one of the following commands from the
 flwr run . --stream \
   --federation-config \
     "num-supernodes=1000 \
-     client-resources-num-cpus=2 \
+     client-resources-num-cpus=1 \
      client-resources-num-gpus=0.0" \
   --run-config conf/cifar10_paper.toml
 ```
@@ -150,7 +150,7 @@ flwr run . --stream \
 flwr run . --stream \
   --federation-config \
     "num-supernodes=1000 \
-     client-resources-num-cpus=2 \
+     client-resources-num-cpus=1 \
      client-resources-num-gpus=0.0" \
   --run-config conf/femnist_paper.toml
 ```
