@@ -23,6 +23,8 @@ def FL_train(cfg, server, clients, dataset):
 
         # Select the clients participating in this round.
         selected_clients = np.asarray(server.select_clients(frac=cfg.frac), dtype=np.int64)
+        if getattr(cfg, "log_clients", False):
+            log.info(f"Clients[{t}]: " + ",".join(str(int(c)) for c in selected_clients))
 
         # Let selected clients train locally and collect their updates.
         res_clients = clients.local_update(server.model, selected_clients, t)
@@ -48,6 +50,17 @@ def prepare(cfg, clients, server, dataset):
     """Prepare for training: set up logging and results dictionary."""
     res_path = os.path.join(cfg.dir_res, f"0_results.npy")
     log = get_logger(cfg.dir_res)
+    if getattr(cfg, "log_clients", False):
+        n_params = sum(p.numel() for p in server.model.parameters())
+        log.info(f"Model: {cfg.model} | parameters: {n_params:,}")
+        train_split = dataset["split_dict"]["train"]
+        test_split = dataset["split_dict"]["test"]
+        n_train = int(sum(len(v) for v in train_split.values()))
+        n_test = int(sum(len(v) for v in test_split.values()))
+        log.info(
+            f"Partition: {cfg.partition} alpha={cfg.dir_alpha} balance={cfg.balance} | "
+            f"clients={cfg.m} | train={n_train} test={n_test} | seed={cfg.seed}"
+        )
     res_dict = defaultdict(list)
     evaluate(cfg, server, dataset, res_dict, log, round_t=0, run_time=0.0)
     clients.res_dict = res_dict

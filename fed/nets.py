@@ -37,8 +37,20 @@ def init_model(cfg, requires_grad=True):
         model = MLP(cfg)
     elif model_name.startswith("resnet"):
         model, _ = build_resnet_from_name(cfg.model, cfg.num_classes, dataset=cfg.dataset)
+    elif model_name in {"vit_moe", "vitmoe", "switch_transformer"}:
+        # Switch Transformer (ViT-MoE) port used by the transfer experiment.
+        from fed.moe_nets import build_vit_moe
+
+        model = build_vit_moe(cfg)
+    elif model_name in {"switch_vit", "switchvit"}:
+        # SwitchViT port used by the Switch Transformer transfer experiment.
+        from fed.switch_vit import build_switch_vit
+
+        model = build_switch_vit(cfg)
     else:
-        raise ValueError(f"Invalid model: {cfg.model}. Supported models: cnn, mlp, resnet*")
+        raise ValueError(
+            f"Invalid model: {cfg.model}. Supported models: cnn, mlp, resnet*, vit_moe, switch_vit"
+        )
 
     model.loss = get_loss_func(cfg)
     cfg.dir_res = create_folder(cfg)

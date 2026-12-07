@@ -1,0 +1,50 @@
+"""Training loop with per-round timing, used only by the ViT-MoE transfer experiment.
+
+The algorithm behaviour is identical to ``fed.federate.FL_train``; the only
+difference is that the wall-clock cost of the local-training phase and of the
+server aggregation phase are recorded separately for every round.  The original
+loop is left untouched so previously reproduced numbers stay reproducible.
+"""
+
+from __future__ import annotations
+
+import time
+
+import numpy as np
+
+from fed.federate import evaluate, prepare
+from utils.utils import plot_acc_loss
+
+
+def FL_train_timed(cfg, server, clients, dataset):
+    """Run federated training while recording per-round train and aggregate time."""
+    res_dict, res_path, log = prepare(cfg, clients, server, dataset)
+    train_start_time = time.time()
+    log.info(f"\n-----Start training ({cfg.device})-----")
+
+    for t in range(0, cfg.T + 1):
+        phase_start = time.perf_counter()
+
+        selected_clients = np.asarray(server.select_clients(frac=cfg.frac), dtype=np.int64)
+        res_clients = clients.local_update(server.model, selected_clients, t)
+        train_elapsed = time.perf_counter() - phase_start
+
+        aggregate_start = time.perf_counter()
+        server.aggregate(res_clients)
+        aggregate_elapsed = time.perf_counter() - aggregate_start
+
+        res_dict["train_time_s"].append(float(train_elapsed))
+        res_dict["aggregate_time_s"].append(float(aggregate_elapsed))
+
+        if t % cfg.save_freq == 0 or t in [1, cfg.T]:
+            eval_start = time.perf_counter()
+            run_time = (time.time() - train_start_time) / 60
+            loss = evaluate(cfg, server, dataset, res_dict, log, round_t=t, run_time=run_time)
+            res_dict["eval_time_s"].append(float(time.perf_counter() - eval_start))
+            if cfg.plot:
+                plot_acc_loss(cfg, res_path)
+            if np.isnan(loss):
+                log.info(f"Early stop due to the loss explosion at round {t}.")
+                break
+
+    log.info("-----End training-----")

@@ -1,0 +1,49 @@
+# FL scenario
+m: 1000 # number of the clients
+T: 500 # number of the rounds
+seed: 77 # random seed
+dir_results: debug # directory to save results
+
+# algorithm dataset model
+alg: craft # name of the algorithm
+dataset: cifar10 # name of the dataset
+model: switch_vit # name of the model architecture
+
+# SwitchViT architecture (matches the execution plan; 9,504,278 parameters)
+input_size: 32
+patch_size: 4
+in_chans: 3
+dim: 256
+depth: 6
+num_heads: 4
+mlp_ratio: 4.0
+num_experts: 4
+top_k: 2
+moe_layers: [1, 3, 5] # 0-based indices -> transformer blocks 2, 4, 6
+capacity_factor: 0.0
+token_dropping: false
+aux_loss_coef: 0.0
+
+# data distribution
+partition: dir # iid or dir (dirichlet)
+dir_alpha: 0.1 # dirichlet alpha
+balance: 0 # balance or imbalance
+
+# server side parameters
+frac: 100 # <=1: fraction of clients per round; >1: absolute active clients per round
+server_lr: 0.1 # server-side learning rate (CRAFT expert step for alg=expert_craft)
+shared_server_lr: 1.0 # FedAvg step for non-expert params when alg=expert_craft
+
+# client side parameters
+lr: 0.005 # client-side learning rate
+lr_decay: 0.999 # learning rate decay for client optimizers, applied per round
+bs: 20 # batch size
+E: 1 # number of local epochs
+
+# Other parameters
+save_freq: 25 # evaluate and save results every save_freq rounds
+device: cuda # cuda or cpu or mps
+plot: 0 # plot or not
+results_root: null # default to ./results under the code root
+dataset_root: null # defaults to ./dataset under the code root
+log_clients: true # log model/partition summary and per-round client ids

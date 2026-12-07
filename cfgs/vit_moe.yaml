@@ -1,0 +1,41 @@
+# Switch Transformer (ViT-MoE) transfer experiment.
+# Every FL setting below is identical to the reproduced CRAFT CIFAR-10 baseline;
+# only `model` and the `moe_*` block differ.
+
+m: 1000
+T: 500
+seed: 77
+alg: craft
+dataset: cifar10
+model: vit_moe
+
+partition: dir
+dir_alpha: 0.1
+balance: 0
+
+frac: 100
+server_lr: 0.1
+
+lr: 0.005
+lr_decay: 0.999
+bs: 20
+E: 1
+
+save_freq: 25
+device: cuda
+plot: 1
+results_root: null
+dataset_root: null
+
+# Model: faithful PyTorch port of lmc-moe ViTModelMoE (CIFAR-10).
+moe_image_size: 32
+moe_patch_size: 4
+moe_embed_dim: 192
+moe_num_heads: 12
+moe_num_layers: 6
+moe_hidden_dim: 768
+moe_hidden_dim_expert: 768
+moe_num_experts: 4
+moe_top_k: 2
+moe_layer_index: 0
+moe_dense_softmax: 0

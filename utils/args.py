@@ -27,6 +27,20 @@ def args_parser(cfg_file="config.yaml"):
     args.add_argument("--model", type=str, help="name of the model")
     args.add_argument("--tag", type=str, help="tag for saving")
     args.add_argument("--debug", type=str2bool, help="debug mode")
+    args.add_argument(
+        "--wm_mode",
+        type=str,
+        choices=["match", "identity"],
+        help="weight-matching behaviour for --alg wmed: 'match' (real alignment) or "
+        "'identity' (forced identity permutation, used to prove the aggregator is "
+        "exactly FedAvg in that limit)",
+    )
+    args.add_argument(
+        "--dump_rounds",
+        type=str,
+        help="comma separated rounds whose global model and client uploads are saved "
+        "to <dir_res>/dumps/round_<t>.pt (used by the same-round counterfactual)",
+    )
     args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
     args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
 

@@ -14,6 +14,9 @@ from matplotlib.font_manager import FontProperties
 from omegaconf import OmegaConf
 
 CRAFT_ALG = "craft"
+# "wmed" = FedAvg with expert/hidden weight matching applied to every client
+# upload before aggregation (fed/fedavg_wm.py).
+SUPPORTED_ALGS = {CRAFT_ALG, "fedavg", "wmed", "expert_craft"}
 
 
 def set_seed(seed):
@@ -63,15 +66,24 @@ def load_cfg(arg):
         )
 
     model_lower = str(getattr(cfg, "model", "")).lower()
-    if model_lower not in {"cnn", "mlp"} and not model_lower.startswith("resnet"):
-        raise ValueError(f"Unsupported model: {cfg.model}. Supported models: cnn, mlp, resnet*.")
+    supported_models = {
+        "cnn", "mlp", "vit_moe", "vitmoe", "switch_transformer",
+        "switch_vit", "switchvit",
+    }
+    if model_lower not in supported_models and not model_lower.startswith("resnet"):
+        raise ValueError(
+            f"Unsupported model: {cfg.model}. "
+            "Supported models: cnn, mlp, resnet*, vit_moe, switch_vit."
+        )
 
     cfg_alg = str(getattr(cfg, "alg", "")).lower()
 
     cfg_alg_base = _parse_alg_name(cfg_alg)
 
-    if cfg_alg_base != CRAFT_ALG:
-        raise ValueError(f"Unsupported algorithm: {cfg.alg}. Supported algorithm: craft.")
+    if cfg_alg_base not in SUPPORTED_ALGS:
+        raise ValueError(
+            f"Unsupported algorithm: {cfg.alg}. Supported algorithms: craft, fedavg, wmed, expert_craft."
+        )
 
     cfg.alg = cfg_alg_base
 
