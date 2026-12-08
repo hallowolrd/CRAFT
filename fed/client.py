@@ -44,8 +44,18 @@ class Clients:
 
 
 def init_optimizer(cfg, model, t):
-    """Initialize the optimizer for local client training."""
+    """Initialize the optimizer for local client training.
+
+    ``momentum`` and ``weight_decay`` default to 0, so configurations that do not
+    set them keep the original plain-SGD behaviour.
+    """
     lr = resolve_round_lr(cfg, t)
+    momentum = float(getattr(cfg, "momentum", 0.0) or 0.0)
+    weight_decay = float(getattr(cfg, "weight_decay", 0.0) or 0.0)
+    if momentum or weight_decay:
+        return torch.optim.SGD(
+            model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay
+        )
     return torch.optim.SGD(model.parameters(), lr=lr)
 
 
@@ -60,7 +70,19 @@ def init_data_loader(cfg, dataset_i, shuffle=True):
 
 
 def resolve_round_lr(cfg, t):
-    """Compute the learning rate for a specific communication round."""
+    """Compute the learning rate for a specific communication round.
+
+    ``lr_schedule`` selects the policy and defaults to ``exp`` (the historical
+    per-round geometric decay driven by ``lr_decay``). ``cosine`` anneals from
+    ``lr`` at round 0 down to ``lr_min`` at round ``T``.
+    """
+    schedule = str(getattr(cfg, "lr_schedule", "exp") or "exp").lower()
+    if schedule == "cosine":
+        total = float(cfg.T) if float(cfg.T) > 0 else 1.0
+        step = min(max(float(t), 0.0), total)
+        lr_min = float(getattr(cfg, "lr_min", 0.0) or 0.0)
+        factor = 0.5 * (1.0 + np.cos(np.pi * step / total))
+        return lr_min + (float(cfg.lr) - lr_min) * factor
     if cfg.lr_decay:
         decay_base = float(cfg.lr_decay)
         decay_step = max(int(t) - 1, 0)

@@ -17,6 +17,9 @@ CRAFT_ALG = "craft"
 # "wmed" = FedAvg with expert/hidden weight matching applied to every client
 # upload before aggregation (fed/fedavg_wm.py).
 SUPPORTED_ALGS = {CRAFT_ALG, "fedavg", "wmed", "expert_craft"}
+# Data protocols: absent/empty -> legacy merged-resplit, "cifar10_official" ->
+# official 50k train split with server-side test on the official 10k test set.
+SUPPORTED_PROTOCOLS = {"cifar10_official"}
 
 
 def set_seed(seed):
@@ -86,6 +89,14 @@ def load_cfg(arg):
         )
 
     cfg.alg = cfg_alg_base
+
+    cfg_protocol = str(getattr(cfg, "data_protocol", "") or "").lower()
+    if cfg_protocol and cfg_protocol not in SUPPORTED_PROTOCOLS:
+        raise ValueError(
+            f"Unsupported data protocol: {cfg.data_protocol}. "
+            f"Supported protocols: {', '.join(sorted(SUPPORTED_PROTOCOLS))}."
+        )
+    cfg.data_protocol = cfg_protocol
 
     return cfg
 
@@ -157,7 +168,8 @@ def create_folder(cfg, dir_parent="results", prefix="test"):
     else:
         base_dir = os.path.join(sys.path[0], dir_parent)
 
-    cfg.tag = get_label(cfg)
+    explicit_tag = getattr(cfg, "tag", None)
+    cfg.tag = str(explicit_tag) if explicit_tag else get_label(cfg)
     test_time = get_time_stamp(time_zone="Europe/Berlin")
     path_folder = f"{prefix}_{cfg.tag}_{test_time}"
 

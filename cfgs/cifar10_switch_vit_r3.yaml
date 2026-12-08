@@ -1,0 +1,52 @@
+# Ablation R3: E=5 and the cosine schedule kept, but weight decay removed.
+# Compare with R1 to isolate the lr-schedule effect; compare with the failed
+# recipe run (E=5 + cosine + wd 5e-4 -> CRAFT 48.81%) to isolate weight decay.
+m: 1000
+T: 250
+seed: 77
+dir_results: debug
+
+alg: craft
+dataset: cifar10
+model: switch_vit
+
+data_protocol: cifar10_official
+server_eval_bs: 256
+
+input_size: 32
+patch_size: 4
+in_chans: 3
+dim: 256
+depth: 6
+num_heads: 4
+mlp_ratio: 4.0
+num_experts: 4
+top_k: 2
+moe_layers: [1, 3, 5]
+capacity_factor: 0.0
+token_dropping: false
+aux_loss_coef: 0.0
+
+partition: dir
+dir_alpha: 0.1
+balance: 0
+
+frac: 100
+server_lr: 0.1
+shared_server_lr: 1.0
+
+lr: 0.005
+lr_decay: 0.999
+lr_schedule: cosine
+lr_min: 0.0
+momentum: 0.0
+weight_decay: 0.0
+bs: 20
+E: 5
+
+save_freq: 25
+device: cuda
+plot: 0
+results_root: null
+dataset_root: null
+log_clients: true

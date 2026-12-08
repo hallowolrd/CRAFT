@@ -1,5 +1,6 @@
 """Federated learning dataset module."""
 
+import hashlib
 import json
 import os
 from collections import defaultdict
@@ -294,6 +295,79 @@ class ArrayDataset(Dataset):
         return img, label
 
 
+def _is_official_protocol(cfg):
+    """Return True for the official CIFAR-10 split protocol."""
+    return str(getattr(cfg, "data_protocol", "") or "").lower() == "cifar10_official"
+
+
+def partition_digest(dataset, num_clients):
+    """Return (sha256 hex, total samples) of the client -> train-index assignment."""
+    digest = hashlib.sha256()
+    total = 0
+    train_split = dataset["split_dict"]["train"]
+    for client_id in range(int(num_clients)):
+        idx = np.sort(np.asarray(train_split.get(client_id, []), dtype=np.int64))
+        total += int(idx.size)
+        digest.update(f"{client_id}:".encode("ascii"))
+        digest.update(np.ascontiguousarray(idx, dtype=np.int64).tobytes())
+    return digest.hexdigest(), total
+
+
+def _init_official_cifar10(
+    cfg,
+    dataset_train,
+    dataset_test,
+    trans_train,
+    trans_test,
+    min_total_samples_per_client=20,
+):
+    """Official CIFAR-10 split: 50,000 training images to clients, 10,000 kept on the server."""
+    if str(cfg.dataset).lower() != "cifar10":
+        raise ValueError("data_protocol=cifar10_official requires dataset=cifar10.")
+
+    train_data, train_labels = _extract_arrays(dataset_train)
+    test_data, test_labels = _extract_arrays(dataset_test)
+    if len(train_labels) != 50000 or len(test_labels) != 10000:
+        raise ValueError(
+            "Official CIFAR-10 split expects 50,000 train / 10,000 test images, got "
+            f"{len(train_labels)} / {len(test_labels)}."
+        )
+
+    client_train = ArrayDataset(train_data, train_labels, transform=trans_train)
+    server_test = ArrayDataset(test_data, test_labels, transform=trans_test)
+
+    partition = _resolve_partition(cfg)
+    rng = np.random.default_rng(getattr(cfg, "seed", None))
+    if partition == "iid":
+        split_dict = _split_iid_indices(train_labels, cfg.m, rng)
+    elif partition == "dir":
+        alpha = float(getattr(cfg, "dir_alpha", getattr(cfg, "Diralpha", 0.1)))
+        balance = bool(getattr(cfg, "balance", True))
+        split_dict = _split_dirichlet_indices(
+            train_labels, cfg.m, cfg.num_classes, alpha, rng, balance=balance
+        )
+    else:
+        raise ValueError(f"Unsupported partition: {partition}. Supported partitions: iid, dir.")
+
+    split_dict = _enforce_min_total_samples_per_client(
+        split_dict,
+        min_total=int(min_total_samples_per_client),
+        rng=rng,
+    )
+
+    dataset = {
+        "train": client_train,
+        "test": server_test,
+        "server_test": server_test,
+        "split_dict": {"train": split_dict},
+    }
+
+    cfg.data_train = int(sum(len(v) for v in split_dict.values()))
+    cfg.data_test = int(len(server_test))
+    cfg.rho = cal_rho(cfg, dataset)
+    return dataset
+
+
 def init_dataset(cfg, min_total_samples_per_client=20, client_train_ratio=0.8):
     """Initialize and partition a federated learning dataset based on configuration."""
     cfg.dataset = _normalize_dataset_name(getattr(cfg, "dataset", None))
@@ -345,6 +419,16 @@ def init_dataset(cfg, min_total_samples_per_client=20, client_train_ratio=0.8):
 
     cfg.data_train = len(dataset_train)
     cfg.data_test = len(dataset_test)
+
+    if _is_official_protocol(cfg):
+        return _init_official_cifar10(
+            cfg,
+            dataset_train,
+            dataset_test,
+            trans_train,
+            trans_test,
+            min_total_samples_per_client=min_total_samples_per_client,
+        )
 
     partition = _resolve_partition(cfg)
     rng = np.random.default_rng(getattr(cfg, "seed", None))

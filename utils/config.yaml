@@ -23,6 +23,10 @@ lr: 0.01 # client-side learning rate
 lr_decay: 0.999 # learning rate decay for client optimizers, applied per round
 bs: 20 # batch size
 E: 1 # number of local epochs
+momentum: 0.0 # SGD momentum (0 keeps plain SGD)
+weight_decay: 0.0 # SGD weight decay
+lr_schedule: exp # exp (lr_decay per round) or cosine (lr -> lr_min over T rounds)
+lr_min: 0.0 # final learning rate for the cosine schedule
 
 # Other parameters
 save_freq: 25 # evaluate and save results every save_freq rounds
