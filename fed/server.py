@@ -6,6 +6,7 @@ import torch
 from fed.craft import CRAFT
 from fed.expert_act_fedavg import ExpertActFedAvg
 from fed.expert_craft import ExpertCRAFT
+from fed.expert_wolf_imq_fedavg import ExpertWoLFIMQFedAvg
 from fed.fedavg_wm import FedAvgWM
 from fed.nets import init_model
 from fed.shared_craft import SharedCRAFT
@@ -28,6 +29,8 @@ class Server:
             self.algorithm = FedAvgWM(cfg, self.model)
         elif cfg.alg == "expert_act_fedavg":
             self.algorithm = ExpertActFedAvg(cfg, self.model)
+        elif cfg.alg == "expert_wolf_imq_fedavg":
+            self.algorithm = ExpertWoLFIMQFedAvg(cfg, self.model)
         elif cfg.alg == "shared_craft":
             self.algorithm = SharedCRAFT(cfg, self.model)
         else:

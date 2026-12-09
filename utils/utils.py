@@ -16,7 +16,15 @@ from omegaconf import OmegaConf
 CRAFT_ALG = "craft"
 # "wmed" = FedAvg with expert/hidden weight matching applied to every client
 # upload before aggregation (fed/fedavg_wm.py).
-SUPPORTED_ALGS = {CRAFT_ALG, "fedavg", "wmed", "expert_craft", "expert_act_fedavg", "shared_craft"}
+SUPPORTED_ALGS = {
+    CRAFT_ALG,
+    "fedavg",
+    "wmed",
+    "expert_craft",
+    "expert_act_fedavg",
+    "shared_craft",
+    "expert_wolf_imq_fedavg",
+}
 # Data protocols: absent/empty -> legacy merged-resplit, "cifar10_official" ->
 # official 50k train split with server-side test on the official 10k test set.
 SUPPORTED_PROTOCOLS = {"cifar10_official"}
@@ -86,7 +94,7 @@ def load_cfg(arg):
     if cfg_alg_base not in SUPPORTED_ALGS:
         raise ValueError(
             f"Unsupported algorithm: {cfg.alg}. Supported algorithms: craft, fedavg, wmed, "
-            "expert_craft, expert_act_fedavg, shared_craft."
+            "expert_craft, expert_act_fedavg, shared_craft, expert_wolf_imq_fedavg."
         )
 
     cfg.alg = cfg_alg_base

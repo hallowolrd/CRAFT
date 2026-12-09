@@ -17,7 +17,9 @@ EXPERT_RHO_MODES = ("sample_count", "activation_count")
 
 # Algorithms that always aggregate their expert groups by dispatch counts, so the
 # client-side counting path must be on regardless of ``expert_rho_mode``.
-ACTIVATION_COUNT_ALGS = ("expert_act_fedavg",)
+# ``expert_wolf_imq_fedavg`` needs the counts to build its routing-frequency
+# history, even though the counts themselves are never used as weights.
+ACTIVATION_COUNT_ALGS = ("expert_act_fedavg", "expert_wolf_imq_fedavg")
 
 
 def resolve_expert_rho_mode(cfg):
@@ -33,10 +35,15 @@ def resolve_expert_rho_mode(cfg):
 def needs_activation_counts(cfg):
     """Return True when the round needs per-expert token dispatch counts.
 
+    ``log_expert_dispatch`` (on by default) records the counts for every
+    algorithm, so a plain ``fedavg`` run also gets its routing statistics.
     ``expert_craft`` asks for them through ``expert_rho_mode=activation_count``;
-    ``expert_act_fedavg`` always weights its expert groups by dispatch counts, so
-    the algorithm name alone is enough to switch counting on.
+    ``expert_act_fedavg`` and ``expert_wolf_imq_fedavg`` always build their expert
+    weights from dispatch statistics, so the algorithm name alone is enough to
+    switch counting on even when the logging is disabled.
     """
+    if bool(getattr(cfg, "log_expert_dispatch", True)):
+        return True
     if resolve_expert_rho_mode(cfg) == "activation_count":
         return True
     return str(getattr(cfg, "alg", "")).lower() in ACTIVATION_COUNT_ALGS

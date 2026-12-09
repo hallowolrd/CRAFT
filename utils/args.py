@@ -49,6 +49,25 @@ def args_parser(cfg_file="config.yaml"):
         help="comma separated rounds whose global model and client uploads are saved "
         "to <dir_res>/dumps/round_<t>.pt (used by the same-round counterfactual)",
     )
+    args.add_argument(
+        "--log_expert_dispatch",
+        type=str2bool,
+        help="record how many tokens each expert of each MoE block received, every "
+        "round, to <dir_res>/expert_dispatch.csv (pooled) and "
+        "<dir_res>/expert_dispatch_clients.csv (per client); default true",
+    )
+    args.add_argument(
+        "--wolf_beta",
+        type=float,
+        help="EMA decay of the per-client routing-frequency history used by "
+        "--alg expert_wolf_imq_fedavg (default 0.9)",
+    )
+    args.add_argument(
+        "--wolf_imq_c",
+        type=float,
+        help="WoLF-IMQ scale c in q = 1 / (1 + (d/c)^2) for --alg "
+        "expert_wolf_imq_fedavg (default 0.1)",
+    )
     args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
     args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
 

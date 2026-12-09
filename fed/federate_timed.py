@@ -10,7 +10,11 @@ difference is that instrumentation is attached:
 * a tidy per-round CSV (``0_rounds.csv``) is rewritten after every evaluation;
 * ``--dump_rounds`` snapshots the global model *before* aggregation together with
   every client upload of that round, so the same-round counterfactual can be run
-  later on exactly identical inputs.
+  later on exactly identical inputs;
+* when ``data_protocol=cifar10_official`` the evaluation goes through
+  :func:`fed.federate.evaluate_server_test` (official 10k test split) instead of
+  the per-client hold-out ``evaluate``, which that protocol does not provide.
+  ``server_test.csv``, ``0_rounds.csv`` and the timing columns are kept.
 
 The original loop is left untouched so previously reproduced numbers stay
 reproducible.
@@ -18,13 +22,21 @@ reproducible.
 
 from __future__ import annotations
 
+import csv
 import os
 import time
 
 import numpy as np
 import torch
 
-from fed.federate import evaluate, prepare
+from fed.federate import (
+    evaluate,
+    evaluate_server_test,
+    is_official_protocol,
+    prepare,
+    record_dispatch,
+    save_results,
+)
 from utils.utils import plot_acc_loss
 
 CSV_COLUMNS = [
@@ -84,9 +96,26 @@ def _write_csv(cfg, rows) -> None:
             f.write(",".join("" if v is None else str(v) for v in row) + "\n")
 
 
+def _read_last_server_test_row(csv_path):
+    """Return ``(accuracy, std)`` of the most recent ``server_test.csv`` row.
+
+    ``evaluate_server_test`` writes one pooled evaluation per round and only
+    returns the loss, so the accuracy is read back from the CSV.  The official
+    protocol has no per-client spread, hence ``std`` is always ``None``.
+    """
+    if not csv_path or not os.path.exists(csv_path):
+        return float("nan"), None
+    with open(csv_path, newline="") as handle:
+        rows = list(csv.reader(handle))
+    if len(rows) < 2:
+        return float("nan"), None
+    return float(rows[-1][4]), None
+
+
 def FL_train_timed(cfg, server, clients, dataset):
     """Run federated training while recording per-round train and aggregate time."""
     res_dict, res_path, log = prepare(cfg, clients, server, dataset)
+    official = is_official_protocol(cfg)
     train_start_time = time.time()
     log.info(f"\n-----Start training ({cfg.device})-----")
     wanted_dumps = _rounds_of(cfg)
@@ -105,6 +134,9 @@ def FL_train_timed(cfg, server, clients, dataset):
 
         # Snapshot before aggregation: server.state is still theta_t here.
         _dump_round(cfg, server, res_clients, t, wanted_dumps, log)
+
+        # Per-expert token dispatch of this round (appended before aggregation).
+        record_dispatch(clients, res_clients, t)
 
         aggregate_start = time.perf_counter()
         server.aggregate(res_clients)
@@ -140,6 +172,47 @@ def FL_train_timed(cfg, server, clients, dataset):
                 str(int(wm_stats.get("hungarian_solves", 0))) if wm_stats else ""
             ),
         }
+
+        if official:
+            # Official 50k/10k protocol: the dataset has no per-client test split,
+            # so every round is scored on the server-side official 10k test set.
+            eval_start = time.perf_counter()
+            run_time = (time.time() - train_start_time) / 60
+            loss = evaluate_server_test(
+                cfg,
+                server,
+                dataset,
+                log,
+                phase="post_aggregate",
+                round_t=t,
+                run_time=run_time,
+            )
+            res_dict["eval_time_s"].append(float(time.perf_counter() - eval_start))
+            acc, acc_std = _read_last_server_test_row(getattr(server, "eval_csv", None))
+            res_dict["round"].append(t)
+            res_dict["loss"].append(loss)
+            res_dict["accu_test"].append(acc)
+            csv_rows.append(
+                [
+                    t,
+                    f"{loss:.6f}",
+                    f"{acc:.6f}",
+                    "" if acc_std is None else f"{acc_std:.6f}",
+                    f"{train_elapsed:.4f}",
+                    f"{aggregate_elapsed:.4f}",
+                    wm_row["wm_match_time_s"],
+                    wm_row["wm_expert_nonid_frac"],
+                    wm_row["wm_hidden_expert_nonid_frac"],
+                    wm_row["wm_hidden_unit_moved_frac"],
+                    wm_row["wm_hungarian_solves"],
+                ]
+            )
+            _write_csv(cfg, csv_rows)
+            save_results(cfg, res_dict)
+            if not np.isfinite(loss):
+                log.info(f"Early stop due to the loss explosion at round {t}.")
+                break
+            continue
 
         if t % cfg.save_freq == 0 or t in [1, cfg.T]:
             eval_start = time.perf_counter()

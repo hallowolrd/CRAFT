@@ -11,6 +11,7 @@ import torch
 from torch.utils.data import DataLoader, Subset
 
 from fed.dataset import DatasetSplit, partition_digest
+from fed.expert_dispatch_log import DispatchLogger
 from utils.utils import get_logger, plot_acc_loss
 
 OFFICIAL_PROTOCOL = "cifar10_official"
@@ -19,6 +20,14 @@ OFFICIAL_PROTOCOL = "cifar10_official"
 def is_official_protocol(cfg):
     """Return True when the run evaluates on the official CIFAR-10 test split."""
     return str(getattr(cfg, "data_protocol", "") or "").lower() == OFFICIAL_PROTOCOL
+
+
+def record_dispatch(clients, res_clients, round_t):
+    """Write this round's per-expert dispatch statistics, if logging is on."""
+    logger = getattr(clients, "dispatch_logger", None)
+    if logger is None:
+        return None
+    return logger.record(round_t, res_clients)
 
 
 def FL_train(cfg, server, clients, dataset):
@@ -38,6 +47,9 @@ def FL_train(cfg, server, clients, dataset):
 
         # Let selected clients train locally and collect their updates.
         res_clients = clients.local_update(server.model, selected_clients, t)
+
+        # Record per-expert token dispatch before the uploads are consumed.
+        record_dispatch(clients, res_clients, t)
 
         # Aggregate client updates into the global model.
         server.aggregate(res_clients)
@@ -100,6 +112,12 @@ def prepare(cfg, clients, server, dataset):
         evaluate(cfg, server, dataset, res_dict, log, round_t=0, run_time=0.0)
     clients.res_dict = res_dict
     clients.log = log
+    clients.dispatch_logger = DispatchLogger(cfg, log, dataset)
+    if clients.dispatch_logger.enabled:
+        log.info(
+            "[dispatch] per-expert token counts -> expert_dispatch.csv "
+            "(per-client detail -> expert_dispatch_clients.csv)"
+        )
     return res_dict, res_path, log
 
 

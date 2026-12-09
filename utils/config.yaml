@@ -21,6 +21,16 @@ server_lr: 0.1 # server-side learning rate
 # sample_count = per-client train images, activation_count = tokens dispatched
 # to that layer/expert during local training in the current round.
 expert_rho_mode: sample_count
+# WoLF-IMQ expert weighting (expert_wolf_imq_fedavg only):
+# beta = EMA decay of each client's four-expert routing-frequency history,
+# imq_c = scale c in q = 1 / (1 + (|f - ema| / c)^2).
+wolf_beta: 0.9
+wolf_imq_c: 0.1
+# Per-round per-expert token dispatch counts for every algorithm:
+# expert_dispatch.csv (pooled per block/expert) and
+# expert_dispatch_clients.csv (per client detail). Counting is cheap and never
+# changes the aggregation, only the tables.
+log_expert_dispatch: true
 
 # client side parameters
 lr: 0.01 # client-side learning rate
