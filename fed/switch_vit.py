@@ -61,6 +61,16 @@ class MoEFFN(nn.Module):
         # Diagnostics filled in by forward(); not part of the parameter set.
         self.last_token_count = 0
         self.last_dispatch_count = 0
+        # Per-expert dispatch counters for the activation-frequency rho variant.
+        # They are only accumulated while ``collect_dispatch_counts`` is True, so
+        # the default path performs no extra bookkeeping beyond a bool check.
+        self.collect_dispatch_counts = False
+        self.expert_dispatch_counts = [0] * self.num_experts
+
+    def reset_dispatch_counts(self) -> None:
+        """Clear the per-expert dispatch counters."""
+        for expert_id in range(self.num_experts):
+            self.expert_dispatch_counts[expert_id] = 0
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, num_tokens, _ = x.shape
@@ -83,6 +93,8 @@ class MoEFFN(nn.Module):
             expert_out = self.experts[expert_id](tokens) * weights.unsqueeze(-1)
             out = out.index_put((b_idx, n_idx), expert_out, accumulate=True)
             dispatched += int(tokens.shape[0])
+            if self.collect_dispatch_counts:
+                self.expert_dispatch_counts[expert_id] += int(tokens.shape[0])
 
         self.last_token_count = int(batch * num_tokens)
         self.last_dispatch_count = dispatched

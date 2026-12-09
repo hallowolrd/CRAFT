@@ -17,6 +17,10 @@ balance: 0 # balance or imbalance
 # server side parameters
 frac: 100 # <=1: fraction of clients per round; >1: absolute active clients per round
 server_lr: 0.1 # server-side learning rate
+# rho source for the 24 expert CRAFT groups (expert_craft only):
+# sample_count = per-client train images, activation_count = tokens dispatched
+# to that layer/expert during local training in the current round.
+expert_rho_mode: sample_count
 
 # client side parameters
 lr: 0.01 # client-side learning rate

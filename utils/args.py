@@ -36,6 +36,14 @@ def args_parser(cfg_file="config.yaml"):
         "exactly FedAvg in that limit)",
     )
     args.add_argument(
+        "--expert_rho_mode",
+        type=str,
+        choices=["sample_count", "activation_count"],
+        help="rho source for the expert CRAFT groups: 'sample_count' (train images, "
+        "default) or 'activation_count' (tokens dispatched to that layer/expert in "
+        "the round)",
+    )
+    args.add_argument(
         "--dump_rounds",
         type=str,
         help="comma separated rounds whose global model and client uploads are saved "

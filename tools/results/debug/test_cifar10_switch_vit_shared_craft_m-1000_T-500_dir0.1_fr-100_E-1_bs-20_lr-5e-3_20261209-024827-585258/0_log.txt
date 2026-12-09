@@ -1,0 +1,72 @@
+==== shared_craft parameter split ====
+total parameters: 9,504,278 | CRAFT layer groups: 68
+shared groups: 44 (3,197,462 params, CRAFT server step 0.1) | expert groups: 24 (6,306,816 params, FedAvg server step 1)
+  [ CRAFT] cls_token                                           256
+  [ CRAFT] pos_embed                                        16,640
+  [ CRAFT] patch_embed                                      12,544
+  [ CRAFT] blocks.0.norm1                                      512
+  [ CRAFT] blocks.0.attn.in_proj_weight                    196,608
+  [ CRAFT] blocks.0.attn.in_proj_bias                          768
+  [ CRAFT] blocks.0.attn.out_proj                           65,792
+  [ CRAFT] blocks.0.norm2                                      512
+  [ CRAFT] blocks.0.ffn.fc1                                263,168
+  [ CRAFT] blocks.0.ffn.fc2                                262,400
+  [ CRAFT] blocks.1.norm1                                      512
+  [ CRAFT] blocks.1.attn.in_proj_weight                    196,608
+  [ CRAFT] blocks.1.attn.in_proj_bias                          768
+  [ CRAFT] blocks.1.attn.out_proj                           65,792
+  [ CRAFT] blocks.1.norm2                                      512
+  [ CRAFT] blocks.1.ffn.router                               1,028
+  [FedAvg] blocks.1.ffn.experts.0.fc1                      263,168
+  [FedAvg] blocks.1.ffn.experts.0.fc2                      262,400
+  [FedAvg] blocks.1.ffn.experts.1.fc1                      263,168
+  [FedAvg] blocks.1.ffn.experts.1.fc2                      262,400
+  [FedAvg] blocks.1.ffn.experts.2.fc1                      263,168
+  [FedAvg] blocks.1.ffn.experts.2.fc2                      262,400
+  [FedAvg] blocks.1.ffn.experts.3.fc1                      263,168
+  [FedAvg] blocks.1.ffn.experts.3.fc2                      262,400
+  [ CRAFT] blocks.2.norm1                                      512
+  [ CRAFT] blocks.2.attn.in_proj_weight                    196,608
+  [ CRAFT] blocks.2.attn.in_proj_bias                          768
+  [ CRAFT] blocks.2.attn.out_proj                           65,792
+  [ CRAFT] blocks.2.norm2                                      512
+  [ CRAFT] blocks.2.ffn.fc1                                263,168
+  [ CRAFT] blocks.2.ffn.fc2                                262,400
+  [ CRAFT] blocks.3.norm1                                      512
+  [ CRAFT] blocks.3.attn.in_proj_weight                    196,608
+  [ CRAFT] blocks.3.attn.in_proj_bias                          768
+  [ CRAFT] blocks.3.attn.out_proj                           65,792
+  [ CRAFT] blocks.3.norm2                                      512
+  [ CRAFT] blocks.3.ffn.router                               1,028
+  [FedAvg] blocks.3.ffn.experts.0.fc1                      263,168
+  [FedAvg] blocks.3.ffn.experts.0.fc2                      262,400
+  [FedAvg] blocks.3.ffn.experts.1.fc1                      263,168
+  [FedAvg] blocks.3.ffn.experts.1.fc2                      262,400
+  [FedAvg] blocks.3.ffn.experts.2.fc1                      263,168
+  [FedAvg] blocks.3.ffn.experts.2.fc2                      262,400
+  [FedAvg] blocks.3.ffn.experts.3.fc1                      263,168
+  [FedAvg] blocks.3.ffn.experts.3.fc2                      262,400
+  [ CRAFT] blocks.4.norm1                                      512
+  [ CRAFT] blocks.4.attn.in_proj_weight                    196,608
+  [ CRAFT] blocks.4.attn.in_proj_bias                          768
+  [ CRAFT] blocks.4.attn.out_proj                           65,792
+  [ CRAFT] blocks.4.norm2                                      512
+  [ CRAFT] blocks.4.ffn.fc1                                263,168
+  [ CRAFT] blocks.4.ffn.fc2                                262,400
+  [ CRAFT] blocks.5.norm1                                      512
+  [ CRAFT] blocks.5.attn.in_proj_weight                    196,608
+  [ CRAFT] blocks.5.attn.in_proj_bias                          768
+  [ CRAFT] blocks.5.attn.out_proj                           65,792
+  [ CRAFT] blocks.5.norm2                                      512
+  [ CRAFT] blocks.5.ffn.router                               1,028
+  [FedAvg] blocks.5.ffn.experts.0.fc1                      263,168
+  [FedAvg] blocks.5.ffn.experts.0.fc2                      262,400
+  [FedAvg] blocks.5.ffn.experts.1.fc1                      263,168
+  [FedAvg] blocks.5.ffn.experts.1.fc2                      262,400
+  [FedAvg] blocks.5.ffn.experts.2.fc1                      263,168
+  [FedAvg] blocks.5.ffn.experts.2.fc2                      262,400
+  [FedAvg] blocks.5.ffn.experts.3.fc1                      263,168
+  [FedAvg] blocks.5.ffn.experts.3.fc2                      262,400
+  [ CRAFT] norm                                                512
+  [ CRAFT] head                                              2,570
+router groups (now under CRAFT): blocks.1.ffn.router, blocks.3.ffn.router, blocks.5.ffn.router | router in CRAFT set: True

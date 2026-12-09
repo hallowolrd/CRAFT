@@ -4,9 +4,11 @@ import numpy as np
 import torch
 
 from fed.craft import CRAFT
+from fed.expert_act_fedavg import ExpertActFedAvg
 from fed.expert_craft import ExpertCRAFT
 from fed.fedavg_wm import FedAvgWM
 from fed.nets import init_model
+from fed.shared_craft import SharedCRAFT
 from utils.utils import apply_model_state
 
 
@@ -24,6 +26,10 @@ class Server:
             self.algorithm = ExpertCRAFT(cfg, self.model)
         elif cfg.alg == "wmed":
             self.algorithm = FedAvgWM(cfg, self.model)
+        elif cfg.alg == "expert_act_fedavg":
+            self.algorithm = ExpertActFedAvg(cfg, self.model)
+        elif cfg.alg == "shared_craft":
+            self.algorithm = SharedCRAFT(cfg, self.model)
         else:
             self.algorithm = None
         self.active_clients = None

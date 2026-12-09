@@ -1,0 +1,24 @@
+expert_act_fedavg | expert slots 12 (6,306,816 params, activation weights) | shared params 3,197,462 (sample weights) | server step expert 1 shared 1
+expert_act_fedavg | round 1 | clients 3 | fallback groups 0 | fallback rounds 0
+  block 1: tokens per expert [1400, 1400, 1400, 1400] | zero-count clients 0/12 | max |act weight - sample weight| 0.0000 0.0000 0.0000 0.0000
+  block 3: tokens per expert [2800, 2800, 2800, 2800] | zero-count clients 0/12 | max |act weight - sample weight| 0.0000 0.0000 0.0000 0.0000
+  block 5: tokens per expert [4200, 4200, 4200, 4200] | zero-count clients 0/12 | max |act weight - sample weight| 0.0000 0.0000 0.0000 0.0000
+expert_act_fedavg | expert slots 12 (6,306,816 params, activation weights) | shared params 3,197,462 (sample weights) | server step expert 1 shared 1
+expert_act_fedavg | expert slots 12 (6,306,816 params, activation weights) | shared params 3,197,462 (sample weights) | server step expert 1 shared 1
+expert_act_fedavg | round 1 | clients 3 | fallback groups 3 | fallback rounds 1
+  block 1: tokens per expert [900, 900, 900, 0] | zero-count clients 9/12 | max |act weight - sample weight| 0.6667 0.6667 0.6667 0.0000
+  block 3: tokens per expert [900, 900, 900, 0] | zero-count clients 9/12 | max |act weight - sample weight| 0.6667 0.6667 0.6667 0.0000
+  block 5: tokens per expert [900, 900, 900, 0] | zero-count clients 9/12 | max |act weight - sample weight| 0.6667 0.6667 0.6667 0.0000
+  growth check: groups on sample fallback [(1, 3), (3, 3), (5, 3)]
+expert_act_fedavg | expert slots 12 (6,306,816 params, activation weights) | shared params 3,197,462 (sample weights) | server step expert 1 shared 1
+expert_act_fedavg | round 1 | clients 3 | fallback groups 3 | fallback rounds 1
+  block 1: tokens per expert [1000, 0, 0, 0] | zero-count clients 9/12 | max |act weight - sample weight| 0.2667 0.0000 0.0000 0.0000
+  block 3: tokens per expert [3, 3, 3, 3] | zero-count clients 0/12 | max |act weight - sample weight| 0.0000 0.0000 0.0000 0.0000
+  block 5: tokens per expert [3, 3, 3, 3] | zero-count clients 0/12 | max |act weight - sample weight| 0.0000 0.0000 0.0000 0.0000
+  growth check: groups on sample fallback [(1, 1), (1, 2), (1, 3)]
+expert_act_fedavg | expert slots 12 (6,306,816 params, activation weights) | shared params 3,197,462 (sample weights) | server step expert 0.5 shared 0.5
+expert_act_fedavg | round 1 | clients 3 | fallback groups 3 | fallback rounds 1
+  block 1: tokens per expert [1000, 0, 0, 0] | zero-count clients 9/12 | max |act weight - sample weight| 0.2667 0.0000 0.0000 0.0000
+  block 3: tokens per expert [3, 3, 3, 3] | zero-count clients 0/12 | max |act weight - sample weight| 0.0000 0.0000 0.0000 0.0000
+  block 5: tokens per expert [3, 3, 3, 3] | zero-count clients 0/12 | max |act weight - sample weight| 0.0000 0.0000 0.0000 0.0000
+  growth check: groups on sample fallback [(1, 1), (1, 2), (1, 3)]

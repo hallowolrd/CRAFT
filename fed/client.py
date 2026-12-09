@@ -8,6 +8,64 @@ from torch.utils.data import DataLoader
 
 from fed.dataset import DatasetSplit
 from fed.federate import move_batch_to_device
+from fed.switch_vit import MoEFFN
+
+# rho sources accepted by expert_craft. "sample_count" is the original
+# train-image weighting; "activation_count" weights each expert group by the
+# number of tokens that client actually dispatched to that layer/expert.
+EXPERT_RHO_MODES = ("sample_count", "activation_count")
+
+# Algorithms that always aggregate their expert groups by dispatch counts, so the
+# client-side counting path must be on regardless of ``expert_rho_mode``.
+ACTIVATION_COUNT_ALGS = ("expert_act_fedavg",)
+
+
+def resolve_expert_rho_mode(cfg):
+    """Return the validated expert CRAFT rho source for ``cfg``."""
+    mode = str(getattr(cfg, "expert_rho_mode", "sample_count") or "sample_count").lower()
+    if mode not in EXPERT_RHO_MODES:
+        raise ValueError(
+            f"Unsupported expert_rho_mode: {mode}. Supported: {EXPERT_RHO_MODES}."
+        )
+    return mode
+
+
+def needs_activation_counts(cfg):
+    """Return True when the round needs per-expert token dispatch counts.
+
+    ``expert_craft`` asks for them through ``expert_rho_mode=activation_count``;
+    ``expert_act_fedavg`` always weights its expert groups by dispatch counts, so
+    the algorithm name alone is enough to switch counting on.
+    """
+    if resolve_expert_rho_mode(cfg) == "activation_count":
+        return True
+    return str(getattr(cfg, "alg", "")).lower() in ACTIVATION_COUNT_ALGS
+
+
+def enable_dispatch_counting(model, enabled):
+    """Toggle per-expert dispatch counting on every MoE layer of ``model``."""
+    for module in model.moe_layers():
+        module.collect_dispatch_counts = bool(enabled)
+        if enabled:
+            module.reset_dispatch_counts()
+
+
+def collect_layer_token_counts(model):
+    """Return ``{block_index: [count per expert]}`` for the last local training.
+
+    Block indices are the ones used in the state-dict names
+    (``blocks.<idx>.ffn.experts.<expert>.fc1``), so they can be matched against
+    the expert CRAFT group keys directly.
+    """
+    counts = {}
+    for name, module in model.named_modules():
+        if not isinstance(module, MoEFFN):
+            continue
+        parts = name.split(".")
+        if len(parts) < 2 or parts[0] != "blocks":
+            raise ValueError(f"Unexpected MoE module path: {name}")
+        counts[int(parts[1])] = list(module.expert_dispatch_counts)
+    return counts
 
 
 class Clients:
@@ -23,10 +81,17 @@ class Clients:
         """Run local training for each selected client and collect their updates."""
         selected_clients = [int(i) for i in selected_clients]
         res_clients = {"models": {}}
+        # Activation-frequency rho only needs the per-round dispatch counts, so
+        # the counting path stays off for the sample-count baseline.
+        collect_activation = needs_activation_counts(self.cfg)
+        if collect_activation:
+            res_clients["expert_token_counts"] = {}
 
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
+            if collect_activation:
+                enable_dispatch_counting(model_i, True)
             dataset_i = DatasetSplit(self.datasets, client_i)
             data_loader = init_data_loader(self.cfg, dataset_i)
             optimizer = init_optimizer(self.cfg, model_i, round_t)
@@ -38,6 +103,11 @@ class Clients:
                     loss = model_i.loss(pred, labels)
                     loss.backward()
                     optimizer.step()
+            if collect_activation:
+                # Counts are per-round statistics: they are reported next to the
+                # upload and never enter the state dict or a checkpoint.
+                res_clients["expert_token_counts"][client_i] = collect_layer_token_counts(model_i)
+                enable_dispatch_counting(model_i, False)
             res_clients["models"][client_i] = model_i.state_dict()
         res_clients["selected_clients"] = selected_clients
         return res_clients
