@@ -241,4 +241,12 @@ def FL_train_timed(cfg, server, clients, dataset):
                 log.info(f"Early stop due to the loss explosion at round {t}.")
                 break
 
+    # Stage-2 (expert ablation) needs the finished global model; save it only when
+    # the diagnostics are enabled so every other run keeps its exact file set.
+    diagnostics = getattr(server, "diagnostics", None)
+    if diagnostics is not None and diagnostics.enabled:
+        path = os.path.join(cfg.dir_res, "final_model.pt")
+        torch.save({k: v.detach().to("cpu", copy=True) for k, v in server.state.items()}, path)
+        log.info(f"[diag] final global model -> {path}")
+
     log.info("-----End training-----")

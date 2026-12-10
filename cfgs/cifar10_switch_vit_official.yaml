@@ -40,6 +40,12 @@ frac: 100 # <=1: fraction of clients per round; >1: absolute active clients per 
 server_lr: 0.1 # server-side learning rate (CRAFT expert step for alg=expert_craft)
 shared_server_lr: 1.0 # FedAvg step for non-expert params when alg=expert_craft
 
+# FedAvg update diagnostics (alg=fedavg only, read-only):
+# per-parameter-group update norms / retention / conflict statistics written to
+# <dir_res>/diagnostics/.  Only the listed rounds pay the (small) extra cost.
+fedavg_diagnostics: false
+fedavg_diag_rounds: "0,1,25,50,100,250,500"
+
 # client side parameters
 lr: 0.005 # client-side learning rate
 lr_decay: 0.999 # learning rate decay for client optimizers, applied per round

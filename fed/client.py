@@ -32,6 +32,17 @@ def resolve_expert_rho_mode(cfg):
     return mode
 
 
+def federated_diagnostics_enabled(cfg):
+    """Return True when the FedAvg update diagnostics are switched on.
+
+    Diagnostics are only meaningful for the plain FedAvg path, so the flag is
+    ignored for every other algorithm.
+    """
+    if not bool(getattr(cfg, "fedavg_diagnostics", False)):
+        return False
+    return str(getattr(cfg, "alg", "")).lower() == "fedavg"
+
+
 def needs_activation_counts(cfg):
     """Return True when the round needs per-expert token dispatch counts.
 
@@ -41,8 +52,12 @@ def needs_activation_counts(cfg):
     ``expert_act_fedavg`` and ``expert_wolf_imq_fedavg`` always build their expert
     weights from dispatch statistics, so the algorithm name alone is enough to
     switch counting on even when the logging is disabled.
+    ``fedavg_diagnostics`` needs the counts for its expert groups even when the
+    dispatch tables themselves are off.
     """
     if bool(getattr(cfg, "log_expert_dispatch", True)):
+        return True
+    if federated_diagnostics_enabled(cfg):
         return True
     if resolve_expert_rho_mode(cfg) == "activation_count":
         return True
@@ -93,6 +108,13 @@ class Clients:
         collect_activation = needs_activation_counts(self.cfg)
         if collect_activation:
             res_clients["expert_token_counts"] = {}
+        # The FedAvg diagnostics need the round index and the true per-client
+        # sample count to reproduce the aggregation weights; both are refused by
+        # ``_aggregate_fedavg`` otherwise.  Nothing else changes.
+        collect_diag = federated_diagnostics_enabled(self.cfg)
+        if collect_diag:
+            res_clients["round"] = int(round_t)
+            res_clients["sample_counts"] = {}
 
         # Local training for each selected client.
         for client_i in selected_clients:
@@ -115,6 +137,8 @@ class Clients:
                 # upload and never enter the state dict or a checkpoint.
                 res_clients["expert_token_counts"][client_i] = collect_layer_token_counts(model_i)
                 enable_dispatch_counting(model_i, False)
+            if collect_diag:
+                res_clients["sample_counts"][client_i] = int(len(dataset_i))
             res_clients["models"][client_i] = model_i.state_dict()
         res_clients["selected_clients"] = selected_clients
         return res_clients

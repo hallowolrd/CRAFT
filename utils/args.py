@@ -74,6 +74,18 @@ def args_parser(cfg_file="config.yaml"):
         help="CRAFT server step applied to the router tensors of --alg router_craft / "
         "router_expert_craft (default: use --server_lr)",
     )
+    args.add_argument(
+        "--fedavg_diagnostics",
+        type=str2bool,
+        help="measure per-parameter-group FedAvg update conflict/retention statistics "
+        "(alg=fedavg only) into <dir_res>/diagnostics/; read-only, default false",
+    )
+    args.add_argument(
+        "--fedavg_diag_rounds",
+        type=str,
+        help="comma separated rounds whose FedAvg diagnostics are recorded, "
+        "e.g. '0,1,25,50,100,250,500'",
+    )
     args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
     args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
 

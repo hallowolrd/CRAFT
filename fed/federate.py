@@ -118,6 +118,16 @@ def prepare(cfg, clients, server, dataset):
             "[dispatch] per-expert token counts -> expert_dispatch.csv "
             "(per-client detail -> expert_dispatch_clients.csv)"
         )
+    diagnostics = getattr(server, "diagnostics", None)
+    if diagnostics is not None and diagnostics.enabled:
+        diagnostics.log = log
+        log.info(
+            "[diag] FedAvg update diagnostics on -> diagnostics/fedavg_update_diagnostics.csv "
+            "(per client -> fedavg_client_update_diagnostics.csv) | rounds "
+            + ",".join(str(r) for r in sorted(diagnostics.rounds))
+        )
+        for line in diagnostics.describe_groups():
+            log.info(line)
     return res_dict, res_path, log
 
 

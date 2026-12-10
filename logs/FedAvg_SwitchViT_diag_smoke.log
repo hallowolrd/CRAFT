@@ -1,0 +1,28 @@
+Model: switch_vit | parameters: 9,504,278
+Protocol: cifar10_official | partition=dir alpha=0.1 balance=0 | clients=1000 | train=50000 server_test=10000 | seed=77
+  [partition] protocol=cifar10_official
+  [partition] num_clients=1000
+  [partition] train_samples_total=50000
+  [partition] expected_train_total=50000
+  [partition] server_test_samples=10000
+  [partition] partition=dir
+  [partition] dir_alpha=0.1
+  [partition] balance=0
+  [partition] seed=77
+  [partition] per_client_min=20
+  [partition] per_client_median=34.0
+  [partition] per_client_max=145
+  [partition] per_client_mean=50.00
+  [partition] sha256=eac2ebcc78b118fb330e7df1aec7c6bb5b869b2f2ef49cf828a216ad2220bdab
+  [init] model sha256=d7b4d9e2b73dab2e0f42c45ec59b3dc51f67b3a04b811fc3dac1eb2a7d7fbf4a
+Server test (init)     | Loss:   2.360 | Accu:   0.074 | n=10000
+[dispatch] per-expert token counts -> expert_dispatch.csv (per-client detail -> expert_dispatch_clients.csv)
+
+-----Start training (cuda)-----
+[dispatch] round    0 | b1[  11973   19201   10876   11640] | b3[  20092    7003   18677    7918] | b5[  14658    8149   17971   12912] | active 10
+Round:    0 | Loss:   2.343 | Accu:   0.165 | n=10000 | Total time:    0.0 min
+[dispatch] round    1 | b1[  11748   15021    7570    7131] | b3[  15130    4983   15445    5912] | b5[  10077    6878   12731   11784] | active 10
+Round:    1 | Loss:   2.289 | Accu:   0.162 | n=10000 | Total time:    0.1 min
+[dispatch] round    2 | b1[  19031   21516   14057    8706] | b3[  18952   11171   21405   11782] | b5[  17588   13840   14478   17404] | active 10
+Round:    2 | Loss:   2.252 | Accu:   0.182 | n=10000 | Total time:    0.1 min
+-----End training-----
