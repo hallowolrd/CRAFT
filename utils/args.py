@@ -68,6 +68,12 @@ def args_parser(cfg_file="config.yaml"):
         help="WoLF-IMQ scale c in q = 1 / (1 + (d/c)^2) for --alg "
         "expert_wolf_imq_fedavg (default 0.1)",
     )
+    args.add_argument(
+        "--router_server_lr",
+        type=float,
+        help="CRAFT server step applied to the router tensors of --alg router_craft / "
+        "router_expert_craft (default: use --server_lr)",
+    )
     args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
     args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
 

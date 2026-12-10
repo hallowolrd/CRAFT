@@ -1,0 +1,2 @@
+expert_wolf_imq_fedavg | expert slots 12 (6,306,816 params) | shared params 3,197,462 (sample weights) | server step 1
+  WoLF-IMQ: q = 1 / (1 + (|f - ema| / c)^2) | c = 0.1 | ema beta = 0.9 | expert weight = normalize(sample_weight * q)

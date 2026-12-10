@@ -9,6 +9,7 @@ from fed.expert_craft import ExpertCRAFT
 from fed.expert_wolf_imq_fedavg import ExpertWoLFIMQFedAvg
 from fed.fedavg_wm import FedAvgWM
 from fed.nets import init_model
+from fed.router_craft import RouterCRAFT, RouterExpertCRAFT
 from fed.shared_craft import SharedCRAFT
 from utils.utils import apply_model_state
 
@@ -33,6 +34,10 @@ class Server:
             self.algorithm = ExpertWoLFIMQFedAvg(cfg, self.model)
         elif cfg.alg == "shared_craft":
             self.algorithm = SharedCRAFT(cfg, self.model)
+        elif cfg.alg == "router_craft":
+            self.algorithm = RouterCRAFT(cfg, self.model)
+        elif cfg.alg == "router_expert_craft":
+            self.algorithm = RouterExpertCRAFT(cfg, self.model)
         else:
             self.algorithm = None
         self.active_clients = None
