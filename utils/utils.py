@@ -1,6 +1,7 @@
 """Utility helpers for CRAFT federated learning experiments."""
 
 import logging
+import math
 import os
 import random
 import sys
@@ -101,6 +102,13 @@ def load_cfg(arg):
         )
 
     cfg.alg = cfg_alg_base
+
+    strength_power = float(getattr(cfg, "expert_strength_power", 0.0))
+    if not math.isfinite(strength_power) or not 0 <= strength_power <= 1:
+        raise ValueError("expert_strength_power must be in [0, 1].")
+    if strength_power > 0 and cfg.alg != "expert_craft":
+        raise ValueError("expert_strength_power > 0 requires alg=expert_craft.")
+    cfg.expert_strength_power = strength_power
 
     cfg_protocol = str(getattr(cfg, "data_protocol", "") or "").lower()
     if cfg_protocol and cfg_protocol not in SUPPORTED_PROTOCOLS:

@@ -44,6 +44,11 @@ def args_parser(cfg_file="config.yaml"):
         "the round)",
     )
     args.add_argument(
+        "--expert_strength_power", type=float,
+        help="expert_craft post-solve energy allocation: 0 (disabled), "
+        "0.5 (square root), 1 (linear), default 0",
+    )
+    args.add_argument(
         "--dump_rounds",
         type=str,
         help="comma separated rounds whose global model and client uploads are saved "

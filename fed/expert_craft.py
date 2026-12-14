@@ -17,6 +17,9 @@ and the zero-update handling are reused from :class:`fed.craft.CRAFT`.
 
 from __future__ import annotations
 
+import csv
+import math
+import os
 import re
 from typing import Dict, List, Optional, Sequence
 
@@ -24,6 +27,7 @@ import torch
 
 from fed.client import resolve_expert_rho_mode
 from fed.craft import CRAFT
+from fed.expert_strength import compute_strength_scales
 from utils.utils import apply_model_state, get_logger
 
 # Names of the expert feed-forward parameters that must be aggregated by CRAFT.
@@ -61,6 +65,13 @@ class ExpertCRAFT(CRAFT):
         # rho source for the 24 expert groups: "sample_count" (train images) or
         # "activation_count" (tokens dispatched to that layer/expert this round).
         self.expert_rho_mode = resolve_expert_rho_mode(cfg)
+        # Zero is the original aggregation path (no additional arithmetic).
+        self.expert_strength_power = float(getattr(cfg, "expert_strength_power", 0.0))
+        if not math.isfinite(self.expert_strength_power) or not 0 <= self.expert_strength_power <= 1:
+            raise ValueError("expert_strength_power must be in [0, 1].")
+        if self.expert_strength_power > 0 and getattr(cfg, "alg", "expert_craft") != "expert_craft":
+            raise ValueError("Expert strength calibration is only supported for expert_craft.")
+        self._strength_round = 0
         # Diagnostics for the activation variant.
         self._activation_rounds = 0
         self._activation_zero_weight_groups = 0
@@ -176,6 +187,8 @@ class ExpertCRAFT(CRAFT):
                 self._diag_fallback_round = int(round_t)
             self.diagnostic_round = int(round_t)
         dispatch_counts = res_clients.get("expert_token_counts")
+        calibrate = self.expert_strength_power > 0
+        raw_group_norms = {}
         for group_id in self.expert_group_ids:
             group = self.groups[group_id]
             group_client_updates = self._stack_group_updates(
@@ -185,6 +198,10 @@ class ExpertCRAFT(CRAFT):
                 selected_client_ids=selected_client_ids,
                 device=device,
             )
+            if calibrate:
+                raw_group_norms[group["key"]] = torch.linalg.vector_norm(
+                    group_client_updates, dim=1
+                ).detach()
             if token_counts is None:
                 selected_client_weights = self._make_selected_client_weights(
                     all_client_weights=server.cfg.rho,
@@ -211,6 +228,11 @@ class ExpertCRAFT(CRAFT):
             del group_client_updates
             next_history[group["key"]] = layer_update.detach().clone()
 
+            if calibrate:
+                # Wait until all experts are solved. Cache the original CRAFT
+                # vector for the next reference direction, not the scaled step.
+                continue
+
             cursor = 0
             for name, shape, numel in group["specs"]:
                 block = layer_update[cursor : cursor + numel].view(shape)
@@ -218,6 +240,12 @@ class ExpertCRAFT(CRAFT):
                 target = current_state[name]
                 scaled = (self.expert_step_size * block).to(target.device)
                 next_state[name] = target - scaled
+
+        if calibrate:
+            self._apply_strength_calibration(
+                current_state, next_state, next_history, raw_group_norms,
+                selected_client_ids, res_clients.get("round")
+            )
 
         self.previous_expert_updates = next_history
 
@@ -239,6 +267,76 @@ class ExpertCRAFT(CRAFT):
 
         apply_model_state(server.model, next_state)
         server.state = server.model.state_dict()
+
+    @torch.no_grad()
+    def _apply_strength_calibration(
+        self, current_state, next_state, solved_groups, raw_group_norms,
+        selected_client_ids, round_t,
+    ) -> None:
+        """Redistribute same-layer energy using full-expert relative norms."""
+        by_layer = {}
+        for group_id in self.expert_group_ids:
+            group = self.groups[group_id]
+            layer, expert = parse_expert_group_key(group["key"])
+            by_layer.setdefault(layer, {}).setdefault(expert, []).append(group)
+
+        weights = [float(self.cfg.rho[cid]) for cid in selected_client_ids]
+        records = []
+        for layer, experts in sorted(by_layer.items()):
+            expert_ids = sorted(experts)
+            # Concatenated fc1/fc2 (including biases) norm, without creating
+            # a second client update matrix or doing another CRAFT solve.
+            local_norms = torch.stack([
+                torch.linalg.vector_norm(
+                    torch.stack([raw_group_norms[g["key"]] for g in experts[e]], dim=0),
+                    dim=0,
+                )
+                for e in expert_ids
+            ], dim=1).cpu().numpy()
+            solved_norms = torch.stack([
+                torch.linalg.vector_norm(torch.stack([
+                    torch.linalg.vector_norm(solved_groups[g["key"]])
+                    for g in experts[e]
+                ]))
+                for e in expert_ids
+            ]).cpu().numpy()
+
+            strength, scales = compute_strength_scales(
+                local_norms, solved_norms, weights, self.expert_strength_power
+            )
+            for idx, expert in enumerate(expert_ids):
+                scale = float(scales[idx])
+                for group in experts[expert]:
+                    layer_update = solved_groups[group["key"]]
+                    cursor = 0
+                    for name, shape, numel in group["specs"]:
+                        block = layer_update[cursor : cursor + numel].view(shape)
+                        cursor += numel
+                        target = current_state[name]
+                        scaled = (self.expert_step_size * scale * block).to(target.device)
+                        next_state[name] = target - scaled
+
+                norm = float(solved_norms[idx])
+                records.append((
+                    self._strength_round if round_t is None else int(round_t),
+                    layer + 1, expert, float(strength[idx]), scale,
+                    norm, scale * norm,
+                ))
+        self._strength_round += 1
+
+        # Compact diagnostic: 12 rows/round, independent of full CRAFT diagnostics.
+        dir_res = getattr(self.cfg, "dir_res", None)
+        if dir_res:
+            path = os.path.join(dir_res, "expert_strength.csv")
+            new_file = not os.path.exists(path)
+            with open(path, "a", newline="") as fh:
+                writer = csv.writer(fh)
+                if new_file:
+                    writer.writerow([
+                        "round", "block", "expert", "relative_strength", "scale",
+                        "craft_norm", "calibrated_norm",
+                    ])
+                writer.writerows(records)
 
     def _diagnostic_group_meta(self, group_key: str) -> tuple:
         """Map an expert group key to ``(block_number, expert, tensor_name)``."""
@@ -485,6 +583,7 @@ class ExpertCRAFT(CRAFT):
             f"FedAvg server step {self.shared_step_size:g})"
         )
         lines.append(f"expert rho mode: {self.expert_rho_mode}")
+        lines.append(f"expert strength power: {self.expert_strength_power:g}")
         for group in self.groups:
             tag = "CRAFT" if group["is_expert"] else "FedAvg"
             lines.append(f"  [{tag:>6s}] {group['key']:<44s} {group['numel']:>10,d}")

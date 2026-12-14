@@ -21,6 +21,8 @@ server_lr: 0.1 # server-side learning rate
 # sample_count = per-client train images, activation_count = tokens dispatched
 # to that layer/expert during local training in the current round.
 expert_rho_mode: sample_count
+# Post-CRAFT same-layer expert amplitude calibration (0 = original CRAFT).
+expert_strength_power: 0.0
 # WoLF-IMQ expert weighting (expert_wolf_imq_fedavg only):
 # beta = EMA decay of each client's four-expert routing-frequency history,
 # imq_c = scale c in q = 1 / (1 + (|f - ema| / c)^2).
