@@ -168,6 +168,14 @@ class ExpertCRAFT(CRAFT):
         # Each group is stacked on its own so peak GPU memory stays at one
         # group (100 x 263,168) instead of the full expert vector.
         next_history: Dict[str, torch.Tensor] = {}
+        previous_history = dict(self.previous_expert_updates)
+        if self.diagnostics is not None:
+            round_t = res_clients.get("round")
+            if round_t is None:
+                round_t = getattr(self, "_diag_fallback_round", 0) + 1
+                self._diag_fallback_round = int(round_t)
+            self.diagnostic_round = int(round_t)
+        dispatch_counts = res_clients.get("expert_token_counts")
         for group_id in self.expert_group_ids:
             group = self.groups[group_id]
             group_client_updates = self._stack_group_updates(
@@ -195,6 +203,10 @@ class ExpertCRAFT(CRAFT):
                 layer_client_updates=group_client_updates,
                 selected_client_weights=selected_client_weights,
                 previous_layer_update=previous_layer_update,
+                group_key=group["key"],
+                group_meta=self._diagnostic_group_meta(group["key"]),
+                client_ids=selected_client_ids,
+                activation_counts=self._group_activation_counts(group["key"], dispatch_counts, selected_client_ids),
             )
             del group_client_updates
             next_history[group["key"]] = layer_update.detach().clone()
@@ -209,11 +221,106 @@ class ExpertCRAFT(CRAFT):
 
         self.previous_expert_updates = next_history
 
+        if self.diagnostics is not None:
+            self._record_expert_concat_diagnostics(
+                current_state=current_state,
+                client_state_by_id=client_state_by_id,
+                selected_client_ids=selected_client_ids,
+                previous_history=previous_history,
+                device=device,
+                server=server,
+            )
+            self.diagnostics.end_round(
+                self.diagnostic_round, route_counts=res_clients.get("expert_class_counts")
+            )
+
         if token_counts is not None:
             self._log_activation_summary(token_counts, selected_client_ids)
 
         apply_model_state(server.model, next_state)
         server.state = server.model.state_dict()
+
+    def _diagnostic_group_meta(self, group_key: str) -> tuple:
+        """Map an expert group key to ``(block_number, expert, tensor_name)``."""
+        layer_index, expert_index = parse_expert_group_key(group_key)
+        tensor_name = "fc1" if group_key.endswith("fc1") else "fc2"
+        return int(layer_index) + 1, int(expert_index), tensor_name
+
+    def _group_activation_counts(
+        self,
+        group_key: str,
+        dispatch_counts,
+        selected_client_ids: Sequence[int],
+    ):
+        """Per-client token counts this expert received, in selection order."""
+        if not dispatch_counts:
+            return None
+        layer_index, expert_index = parse_expert_group_key(group_key)
+        counts = []
+        for client_id in selected_client_ids:
+            layer = (dispatch_counts.get(int(client_id)) or {}).get(layer_index)
+            counts.append(int(layer[expert_index]) if layer is not None else 0)
+        return counts
+
+    def _record_expert_concat_diagnostics(
+        self,
+        current_state,
+        client_state_by_id,
+        selected_client_ids: Sequence[int],
+        previous_history: Dict[str, torch.Tensor],
+        device,
+        server,
+    ) -> None:
+        """Counterfactual expert-level geometry: ``fc1``+``fc2`` as one matrix.
+
+        This is *not* what CRAFT solved (it solves the two tensors apart); it is
+        reported as a separate variant so the two granularities can be compared.
+        """
+        by_expert: Dict[tuple, List[int]] = {}
+        for group_id in self.expert_group_ids:
+            layer_index, expert_index = parse_expert_group_key(self.groups[group_id]["key"])
+            by_expert.setdefault((layer_index, expert_index), []).append(group_id)
+
+        weights = self._make_selected_client_weights(
+            all_client_weights=server.cfg.rho,
+            selected_client_ids=selected_client_ids,
+            like=torch.zeros(1, device=device),
+        )
+        for (layer_index, expert_index), group_ids in sorted(by_expert.items()):
+            matrices = [
+                self._stack_group_updates(
+                    group=self.groups[group_id],
+                    client_state_by_id=client_state_by_id,
+                    current_state=current_state,
+                    selected_client_ids=selected_client_ids,
+                    device=device,
+                )
+                for group_id in group_ids
+            ]
+            if len(matrices) == 1:
+                raw = matrices[0]
+            else:
+                raw = torch.cat(matrices, dim=1)
+            del matrices
+
+            keys = [self.groups[group_id]["key"] for group_id in group_ids]
+            previous_parts = [previous_history.get(key) for key in keys]
+            if any(part is None for part in previous_parts):
+                history = torch.zeros(raw.shape[1], device=raw.device, dtype=raw.dtype)
+            else:
+                history = torch.cat([part.to(raw.device, dtype=raw.dtype) for part in previous_parts])
+                norm = torch.linalg.vector_norm(history)
+                history = history / norm if norm > 0 else torch.zeros_like(history)
+
+            self.diagnostics.record_expert_concat(
+                round_t=int(self.diagnostic_round),
+                block=int(layer_index) + 1,
+                expert=int(expert_index),
+                raw_updates=raw,
+                history=history,
+                weights=weights,
+            )
+            del raw
 
     def _activation_client_weights(
         self,

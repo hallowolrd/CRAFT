@@ -25,6 +25,11 @@ class CRAFT:
         self.flat_update_size = 0
         self.previous_aggregate_update: Optional[torch.Tensor] = None
         self.layer_group_slices = self._build_layer_group_slices(model)
+        # Read-only diagnostics (fed/craft_diagnostics.py).  ``None`` unless the
+        # caller attaches one, in which case the solver reports every group it
+        # solved; the arithmetic is untouched either way.
+        self.diagnostics = None
+        self.diagnostic_round: Optional[int] = None
 
     def aggregate(self, server, res_clients: dict) -> None:
         """Aggregate selected client states and update the server model."""
@@ -39,6 +44,12 @@ class CRAFT:
             selected_client_ids=selected_client_ids,
             device=device,
         )
+        if self.diagnostics is not None:
+            round_t = res_clients.get("round")
+            if round_t is None:
+                round_t = getattr(self, "_diag_fallback_round", -1) + 1
+                self._diag_fallback_round = int(round_t)
+            self.diagnostic_round = int(round_t)
         selected_client_weights = self._make_selected_client_weights(
             all_client_weights=server.cfg.rho,
             selected_client_ids=selected_client_ids,
@@ -48,20 +59,28 @@ class CRAFT:
         aggregate_update = self._compute_layerwise_craft_update(
             client_update_matrix=client_update_matrix,
             selected_client_weights=selected_client_weights,
+            selected_client_ids=selected_client_ids,
         )
         next_state = self._apply_server_update(current_state, aggregate_update)
 
         apply_model_state(server.model, next_state)
         server.state = server.model.state_dict()
 
+        if self.diagnostics is not None:
+            self.diagnostics.end_round(
+                int(self.diagnostic_round if self.diagnostic_round is not None else 0),
+                route_counts=res_clients.get("expert_class_counts"),
+            )
+
     def _compute_layerwise_craft_update(
         self,
         client_update_matrix: torch.Tensor,
         selected_client_weights: torch.Tensor,
+        selected_client_ids: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         """Compute the flattened CRAFT update by solving each layer group."""
         layer_updates = []
-        for layer_slice in self.layer_group_slices:
+        for index, layer_slice in enumerate(self.layer_group_slices):
             previous_layer_update = (
                 self.previous_aggregate_update[layer_slice]
                 if self.previous_aggregate_update is not None
@@ -71,6 +90,9 @@ class CRAFT:
                 layer_client_updates=client_update_matrix[:, layer_slice],
                 selected_client_weights=selected_client_weights,
                 previous_layer_update=previous_layer_update,
+                group_key=f"group_{index}",
+                group_meta=(-1, -1, ""),
+                client_ids=selected_client_ids,
             )
             layer_updates.append(layer_update)
 
@@ -83,6 +105,10 @@ class CRAFT:
         layer_client_updates: torch.Tensor,
         selected_client_weights: torch.Tensor,
         previous_layer_update: Optional[torch.Tensor],
+        group_key: Optional[str] = None,
+        group_meta: Optional[Tuple[int, int, str]] = None,
+        client_ids: Optional[Sequence[int]] = None,
+        activation_counts: Optional[Sequence[int]] = None,
     ) -> torch.Tensor:
         """
         Solve the CRAFT projection problem for one layer group.
@@ -92,6 +118,9 @@ class CRAFT:
             - update_directions: holds row-normalized local updates U(g_i^{t,q}).
             - reference_direction: holds hat{g}_t^q.
             - projection_residual: holds rho_t - U_t^q hat{g}_t^q.
+
+        ``group_key``/``group_meta``/``client_ids`` are only used to feed the
+        read-only diagnostics; they never influence the returned update.
         """
         if layer_client_updates.ndim != 2:
             raise ValueError("Layer client updates must be a 2-dimensional tensor.")
@@ -100,12 +129,23 @@ class CRAFT:
         client_update_norms = torch.linalg.vector_norm(layer_client_updates, dim=1)
         usable_client_mask = client_update_norms > 0
         if not torch.any(usable_client_mask):
-            return layer_client_updates.new_zeros(layer_width)
+            zeros = layer_client_updates.new_zeros(layer_width)
+            self._record_group_diagnostics(
+                group_key=group_key,
+                group_meta=group_meta,
+                raw_updates=layer_client_updates,
+                usable_mask=usable_client_mask,
+                directions=layer_client_updates[:0],
+                weights=selected_client_weights[:0],
+                history=layer_client_updates.new_zeros(layer_width),
+                layer_update=zeros,
+                residual=layer_client_updates.new_zeros(0),
+                client_ids=client_ids,
+                activation_counts=activation_counts,
+            )
+            return zeros
 
         usable_updates = layer_client_updates[usable_client_mask]
-        if usable_updates.shape[0] == 1:
-            return usable_updates[0]
-
         usable_update_norms = client_update_norms[usable_client_mask]
         usable_client_weights = self._normalize_client_weights(
             selected_client_weights[usable_client_mask]
@@ -123,14 +163,81 @@ class CRAFT:
             like=layer_client_updates,
         )
 
+        if usable_updates.shape[0] == 1:
+            # A single usable direction is returned unchanged; the projection
+            # residual is undefined, so only the geometry is recorded.
+            self._record_group_diagnostics(
+                group_key=group_key,
+                group_meta=group_meta,
+                raw_updates=layer_client_updates,
+                usable_mask=usable_client_mask,
+                directions=update_directions,
+                weights=usable_client_weights,
+                history=reference_direction,
+                layer_update=usable_updates[0],
+                residual=usable_client_weights.new_zeros(0),
+                client_ids=client_ids,
+                activation_counts=activation_counts,
+            )
+            return usable_updates[0]
+
         projection_residual = usable_client_weights - update_directions @ reference_direction
         layer_update = (
             reference_direction + torch.linalg.pinv(update_directions) @ projection_residual
         )
 
+        self._record_group_diagnostics(
+            group_key=group_key,
+            group_meta=group_meta,
+            raw_updates=layer_client_updates,
+            usable_mask=usable_client_mask,
+            directions=update_directions,
+            weights=usable_client_weights,
+            history=reference_direction,
+            layer_update=layer_update,
+            residual=projection_residual,
+            client_ids=client_ids,
+            activation_counts=activation_counts,
+        )
+
         if torch.linalg.vector_norm(layer_update) <= 0:
             return layer_client_updates.new_zeros(layer_width)
         return layer_update
+
+    def _record_group_diagnostics(
+        self,
+        group_key,
+        group_meta,
+        raw_updates,
+        usable_mask,
+        directions,
+        weights,
+        history,
+        layer_update,
+        residual,
+        client_ids,
+        activation_counts,
+    ) -> None:
+        """Hand the solved group to the diagnostics; a no-op when disabled."""
+        if self.diagnostics is None or group_key is None or client_ids is None:
+            return
+        block, expert, tensor_name = group_meta if group_meta is not None else (-1, -1, "")
+        self.diagnostics.on_group_solved(
+            round_t=int(self.diagnostic_round if self.diagnostic_round is not None else 0),
+            group_key=group_key,
+            block=block,
+            expert=expert,
+            tensor_name=tensor_name,
+            raw_updates=raw_updates,
+            usable_mask=usable_mask,
+            directions=directions,
+            weights=weights,
+            history=history,
+            layer_update=layer_update,
+            residual=residual,
+            client_ids=client_ids,
+            activation_counts=activation_counts,
+        )
 
     def _normalized_reference_direction(
         self,

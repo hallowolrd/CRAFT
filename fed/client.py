@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader
 
 from fed.dataset import DatasetSplit
 from fed.federate import move_batch_to_device
+from fed.craft_diagnostics import clear_current_labels, set_current_labels
 from fed.switch_vit import MoEFFN
 
 # rho sources accepted by expert_craft. "sample_count" is the original
@@ -43,6 +44,18 @@ def federated_diagnostics_enabled(cfg):
     return str(getattr(cfg, "alg", "")).lower() == "fedavg"
 
 
+# Algorithms whose aggregation is CRAFT-based; the CRAFT diagnostics can only
+# be attached to them.
+CRAFT_ALGS = ("craft", "expert_craft", "shared_craft", "router_craft", "router_expert_craft")
+
+
+def craft_diagnostics_enabled(cfg):
+    """Return True when the CRAFT diagnostics are switched on for this run."""
+    if not bool(getattr(cfg, "craft_diagnostics", False)):
+        return False
+    return str(getattr(cfg, "alg", "")).lower() in CRAFT_ALGS
+
+
 def needs_activation_counts(cfg):
     """Return True when the round needs per-expert token dispatch counts.
 
@@ -52,12 +65,14 @@ def needs_activation_counts(cfg):
     ``expert_act_fedavg`` and ``expert_wolf_imq_fedavg`` always build their expert
     weights from dispatch statistics, so the algorithm name alone is enough to
     switch counting on even when the logging is disabled.
-    ``fedavg_diagnostics`` needs the counts for its expert groups even when the
-    dispatch tables themselves are off.
+    ``fedavg_diagnostics`` and ``craft_diagnostics`` need the counts for their
+    activation metrics even when the dispatch tables themselves are off.
     """
     if bool(getattr(cfg, "log_expert_dispatch", True)):
         return True
     if federated_diagnostics_enabled(cfg):
+        return True
+    if craft_diagnostics_enabled(cfg):
         return True
     if resolve_expert_rho_mode(cfg) == "activation_count":
         return True
@@ -90,6 +105,37 @@ def collect_layer_token_counts(model):
     return counts
 
 
+def collect_layer_class_counts(model):
+    """Return ``{block_index: tensor[experts, classes]}`` for the last training.
+
+    Only filled when the CRAFT diagnostics asked every MoE layer to attribute its
+    dispatched tokens to the batch label; the matrices are plain counters.
+    """
+    counts = {}
+    for name, module in model.named_modules():
+        if not isinstance(module, MoEFFN):
+            continue
+        if module.route_class_counts is None:
+            continue
+        parts = name.split(".")
+        if len(parts) < 2 or parts[0] != "blocks":
+            raise ValueError(f"Unexpected MoE module path: {name}")
+        counts[int(parts[1])] = module.route_class_counts.detach().to("cpu", copy=True)
+    return counts
+
+
+def enable_route_class_counting(model, num_classes):
+    """Start class-conditional dispatch counting on every MoE layer."""
+    for module in model.moe_layers():
+        module.enable_route_class_counts(num_classes)
+
+
+def disable_route_class_counting(model):
+    """Stop class-conditional dispatch counting."""
+    for module in model.moe_layers():
+        module.disable_route_class_counts()
+
+
 class Clients:
     """Encapsulates all client-side responsibilities for federated learning."""
 
@@ -115,12 +161,20 @@ class Clients:
         if collect_diag:
             res_clients["round"] = int(round_t)
             res_clients["sample_counts"] = {}
+        # CRAFT diagnostics need the round index and, per round, how many tokens
+        # of each class reached each expert.
+        collect_craft_diag = craft_diagnostics_enabled(self.cfg)
+        if collect_craft_diag:
+            res_clients["round"] = int(round_t)
+            res_clients["expert_class_counts"] = {}
 
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
             if collect_activation:
                 enable_dispatch_counting(model_i, True)
+            if collect_craft_diag:
+                enable_route_class_counting(model_i, int(getattr(self.cfg, "num_classes", 10)))
             dataset_i = DatasetSplit(self.datasets, client_i)
             data_loader = init_data_loader(self.cfg, dataset_i)
             optimizer = init_optimizer(self.cfg, model_i, round_t)
@@ -128,15 +182,24 @@ class Clients:
                 for batch in data_loader:
                     data, labels = move_batch_to_device(batch, self.device)
                     model_i.zero_grad()
+                    if collect_craft_diag:
+                        # Lets each MoE layer attribute its dispatched tokens to
+                        # the true label; a plain lookup, never part of the graph.
+                        set_current_labels(labels)
                     pred = model_i(data)
                     loss = model_i.loss(pred, labels)
                     loss.backward()
                     optimizer.step()
+            if collect_craft_diag:
+                clear_current_labels()
             if collect_activation:
                 # Counts are per-round statistics: they are reported next to the
                 # upload and never enter the state dict or a checkpoint.
                 res_clients["expert_token_counts"][client_i] = collect_layer_token_counts(model_i)
                 enable_dispatch_counting(model_i, False)
+            if collect_craft_diag:
+                res_clients["expert_class_counts"][client_i] = collect_layer_class_counts(model_i)
+                disable_route_class_counting(model_i)
             if collect_diag:
                 res_clients["sample_counts"][client_i] = int(len(dataset_i))
             res_clients["models"][client_i] = model_i.state_dict()

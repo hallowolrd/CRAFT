@@ -75,6 +75,13 @@ def args_parser(cfg_file="config.yaml"):
         "router_expert_craft (default: use --server_lr)",
     )
     args.add_argument(
+        "--craft_diagnostics",
+        type=str2bool,
+        help="measure read-only CRAFT diagnostics (eta/gamma, singular spectrum, "
+        "alignment error, routing-by-class stability, per-client direction "
+        "stability) for any CRAFT-based algorithm; default false",
+    )
+    args.add_argument(
         "--fedavg_diagnostics",
         type=str2bool,
         help="measure per-parameter-group FedAvg update conflict/retention statistics "

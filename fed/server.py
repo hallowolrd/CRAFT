@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from fed.craft import CRAFT
+from fed.craft_diagnostics import CRAFTDiagnostics
 from fed.expert_act_fedavg import ExpertActFedAvg
 from fed.expert_craft import ExpertCRAFT
 from fed.expert_wolf_imq_fedavg import ExpertWoLFIMQFedAvg
@@ -51,6 +52,11 @@ class Server:
             getattr(cfg, "fedavg_diagnostics", False)
         ):
             self.diagnostics = FedAvgDiagnostics(cfg, self.state)
+        # Read-only CRAFT diagnostics: attached to any CRAFT-based algorithm.
+        self.craft_diagnostics = None
+        if isinstance(self.algorithm, CRAFT) and bool(getattr(cfg, "craft_diagnostics", False)):
+            self.craft_diagnostics = CRAFTDiagnostics(cfg)
+            self.algorithm.diagnostics = self.craft_diagnostics
 
     def select_clients(self, frac):
         """Randomly select clients to participate in the current round."""

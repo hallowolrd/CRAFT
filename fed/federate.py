@@ -128,6 +128,14 @@ def prepare(cfg, clients, server, dataset):
         )
         for line in diagnostics.describe_groups():
             log.info(line)
+    craft_diagnostics = getattr(server, "craft_diagnostics", None)
+    if craft_diagnostics is not None and craft_diagnostics.enabled:
+        craft_diagnostics.log = log
+        log.info(
+            "[craft-diag] CRAFT diagnostics on -> diagnostics/craft_group_diagnostics.csv "
+            "(experts -> craft_expert_diagnostics.csv, clients -> "
+            "craft_client_diagnostics.csv, routing -> craft_route_class.csv)"
+        )
     return res_dict, res_path, log
 
 

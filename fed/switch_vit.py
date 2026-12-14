@@ -66,11 +66,28 @@ class MoEFFN(nn.Module):
         # the default path performs no extra bookkeeping beyond a bool check.
         self.collect_dispatch_counts = False
         self.expert_dispatch_counts = [0] * self.num_experts
+        # Class-conditional dispatch counters, used only by the CRAFT
+        # diagnostics: ``route_class_counts[e, c]`` counts the tokens expert ``e``
+        # received from class ``c`` during the current round.  Enabled by the
+        # client only when the diagnostics are on; the forward maths is identical.
+        self.collect_route_classes = False
+        self.route_class_counts = None
 
     def reset_dispatch_counts(self) -> None:
         """Clear the per-expert dispatch counters."""
         for expert_id in range(self.num_experts):
             self.expert_dispatch_counts[expert_id] = 0
+
+    def enable_route_class_counts(self, num_classes: int) -> None:
+        """Start counting how many tokens of each class reached each expert."""
+        self.collect_route_classes = True
+        self.route_class_counts = torch.zeros(
+            self.num_experts, int(num_classes), dtype=torch.int64
+        )
+
+    def disable_route_class_counts(self) -> None:
+        """Stop the class-conditional counting and keep the last matrix."""
+        self.collect_route_classes = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch, num_tokens, _ = x.shape
@@ -78,6 +95,14 @@ class MoEFFN(nn.Module):
         # Routing probabilities are computed in FP32 regardless of model dtype.
         probs = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
         topk_prob, topk_idx = torch.topk(probs, self.top_k, dim=-1)
+
+        labels = None
+        if self.collect_route_classes:
+            from fed.craft_diagnostics import get_current_labels
+
+            labels = get_current_labels()
+            if labels is not None and int(labels.numel()) != batch:
+                labels = None
 
         out = x.new_zeros(x.shape)
         dispatched = 0
@@ -95,6 +120,16 @@ class MoEFFN(nn.Module):
             dispatched += int(tokens.shape[0])
             if self.collect_dispatch_counts:
                 self.expert_dispatch_counts[expert_id] += int(tokens.shape[0])
+            if labels is not None and self.route_class_counts is not None:
+                # Attribute every dispatched token to its true class; counting
+                # only, never part of the graph.
+                histogram = torch.bincount(
+                    labels[b_idx].detach(),
+                    minlength=self.route_class_counts.shape[1],
+                )
+                self.route_class_counts[expert_id] += histogram.to(
+                    self.route_class_counts.device
+                )[: self.route_class_counts.shape[1]]
 
         self.last_token_count = int(batch * num_tokens)
         self.last_dispatch_count = dispatched

@@ -43,6 +43,7 @@ shared_server_lr: 1.0 # FedAvg step for non-expert params when alg=expert_craft
 # FedAvg update diagnostics (alg=fedavg only, read-only):
 # per-parameter-group update norms / retention / conflict statistics written to
 # <dir_res>/diagnostics/.  Only the listed rounds pay the (small) extra cost.
+craft_diagnostics: false # read-only CRAFT diagnostics (CRAFT-based algs only)
 fedavg_diagnostics: false
 fedavg_diag_rounds: "0,1,25,50,100,250,500"
 
