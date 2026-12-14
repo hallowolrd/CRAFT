@@ -23,9 +23,10 @@ import os
 import re
 from typing import Dict, List, Optional, Sequence
 
+import numpy as np
 import torch
 
-from fed.client import resolve_expert_rho_mode
+from fed.client import resolve_expert_rho_mode, resolve_expert_strength_weight
 from fed.craft import CRAFT
 from fed.expert_strength import compute_strength_scales
 from utils.utils import apply_model_state, get_logger
@@ -69,12 +70,20 @@ class ExpertCRAFT(CRAFT):
         self.expert_strength_power = float(getattr(cfg, "expert_strength_power", 0.0))
         if not math.isfinite(self.expert_strength_power) or not 0 <= self.expert_strength_power <= 1:
             raise ValueError("expert_strength_power must be in [0, 1].")
+        # Weighting of the strength estimate itself; independent of the rho mode,
+        # so the CRAFT alignment target is never changed by this switch.
+        self.expert_strength_weight = resolve_expert_strength_weight(cfg)
         if self.expert_strength_power > 0 and getattr(cfg, "alg", "expert_craft") != "expert_craft":
             raise ValueError("Expert strength calibration is only supported for expert_craft.")
         self._strength_round = 0
         # Diagnostics for the activation variant.
         self._activation_rounds = 0
         self._activation_zero_weight_groups = 0
+        # Anomaly counters of the strength estimate (zero activation with a
+        # nonzero expert update, or an expert nobody activated).
+        self._strength_fallback_weights = 0
+        self._strength_zero_weight_experts = 0
+        self._strength_zero_energy_layers = 0
         self._build_groups()
         self._log_group_summary()
 
@@ -155,18 +164,28 @@ class ExpertCRAFT(CRAFT):
         if missing:
             raise KeyError(f"Missing local model states for clients: {missing}")
 
+        # Two independent consumers read this round's per-expert token counts:
+        # the CRAFT rho source (``expert_rho_mode``) and the optional
+        # activation-weighted strength estimate (``expert_strength_weight``).
+        # Only the rho source may change the solver input.
         token_counts = None
-        if self.expert_rho_mode == "activation_count":
+        needs_counts = (
+            self.expert_rho_mode == "activation_count"
+            or self._strength_uses_activation_counts()
+        )
+        if needs_counts:
             token_counts = res_clients.get("expert_token_counts")
             if token_counts is None:
                 raise KeyError(
-                    "expert_rho_mode=activation_count requires "
+                    "activation-count weighted expert updates require "
                     "res_clients['expert_token_counts'] from the client pass."
                 )
             absent = [cid for cid in selected_client_ids if cid not in token_counts]
             if absent:
                 raise KeyError(f"Missing expert token counts for clients: {absent}")
-            self._activation_rounds += 1
+            if self.expert_rho_mode == "activation_count":
+                self._activation_rounds += 1
+        rho_token_counts = token_counts if self.expert_rho_mode == "activation_count" else None
 
         # Shared parameters: sample-count weighted FedAvg with step 1.0.
         next_state = self._shared_fedavg_state(
@@ -202,7 +221,7 @@ class ExpertCRAFT(CRAFT):
                 raw_group_norms[group["key"]] = torch.linalg.vector_norm(
                     group_client_updates, dim=1
                 ).detach()
-            if token_counts is None:
+            if rho_token_counts is None:
                 selected_client_weights = self._make_selected_client_weights(
                     all_client_weights=server.cfg.rho,
                     selected_client_ids=selected_client_ids,
@@ -211,7 +230,7 @@ class ExpertCRAFT(CRAFT):
             else:
                 selected_client_weights = self._activation_client_weights(
                     group_key=group["key"],
-                    token_counts=token_counts,
+                    token_counts=rho_token_counts,
                     selected_client_ids=selected_client_ids,
                     like=group_client_updates,
                 )
@@ -244,7 +263,7 @@ class ExpertCRAFT(CRAFT):
         if calibrate:
             self._apply_strength_calibration(
                 current_state, next_state, next_history, raw_group_norms,
-                selected_client_ids, res_clients.get("round")
+                selected_client_ids, res_clients.get("round"), token_counts,
             )
 
         self.previous_expert_updates = next_history
@@ -262,16 +281,48 @@ class ExpertCRAFT(CRAFT):
                 self.diagnostic_round, route_counts=res_clients.get("expert_class_counts")
             )
 
-        if token_counts is not None:
-            self._log_activation_summary(token_counts, selected_client_ids)
+        if rho_token_counts is not None:
+            self._log_activation_summary(rho_token_counts, selected_client_ids)
 
         apply_model_state(server.model, next_state)
         server.state = server.model.state_dict()
 
+    def _strength_uses_activation_counts(self) -> bool:
+        """Return True when the strength estimate is weighted by token counts."""
+        return (
+            self.expert_strength_power > 0
+            and self.expert_strength_weight == "activation_count"
+        )
+
+    def _activation_strength_weights(
+        self,
+        layer_index: int,
+        expert_ids: Sequence[int],
+        token_counts,
+        selected_client_ids: Sequence[int],
+    ) -> "np.ndarray":
+        """Per-expert token counts of one MoE layer, shape ``[clients, experts]``.
+
+        Each expert is normalised on its own inside ``compute_strength_scales``,
+        so a client that never routed here simply does not vote for that expert.
+        """
+        counts = np.zeros((len(selected_client_ids), len(expert_ids)), dtype=np.float64)
+        for row, client_id in enumerate(selected_client_ids):
+            per_client = token_counts.get(int(client_id))
+            layer_counts = None if per_client is None else per_client.get(int(layer_index))
+            if layer_counts is None:
+                raise KeyError(
+                    f"Client {client_id} reported no expert counts for block {layer_index}."
+                )
+            for column, expert in enumerate(expert_ids):
+                if expert < len(layer_counts):
+                    counts[row, column] = float(layer_counts[expert])
+        return counts
+
     @torch.no_grad()
     def _apply_strength_calibration(
         self, current_state, next_state, solved_groups, raw_group_norms,
-        selected_client_ids, round_t,
+        selected_client_ids, round_t, token_counts=None,
     ) -> None:
         """Redistribute same-layer energy using full-expert relative norms."""
         by_layer = {}
@@ -280,8 +331,16 @@ class ExpertCRAFT(CRAFT):
             layer, expert = parse_expert_group_key(group["key"])
             by_layer.setdefault(layer, {}).setdefault(expert, []).append(group)
 
-        weights = [float(self.cfg.rho[cid]) for cid in selected_client_ids]
+        sample_weights = [float(self.cfg.rho[cid]) for cid in selected_client_ids]
+        use_activation = self.expert_strength_weight == "activation_count"
+        if use_activation and token_counts is None:
+            raise KeyError(
+                "expert_strength_weight=activation_count needs this round's "
+                "expert token counts."
+            )
+        round_index = self._strength_round if round_t is None else int(round_t)
         records = []
+        summary_rows = []
         for layer, experts in sorted(by_layer.items()):
             expert_ids = sorted(experts)
             # Concatenated fc1/fc2 (including biases) norm, without creating
@@ -301,9 +360,24 @@ class ExpertCRAFT(CRAFT):
                 for e in expert_ids
             ]).cpu().numpy()
 
+            if use_activation:
+                weights = self._activation_strength_weights(
+                    layer, expert_ids, token_counts, selected_client_ids
+                )
+                # A client that moved an expert but routed no token to it falls
+                # back to its sample count.
+                fallback = sample_weights
+            else:
+                weights = sample_weights
+                fallback = None
+            stats = {}
             strength, scales = compute_strength_scales(
-                local_norms, solved_norms, weights, self.expert_strength_power
+                local_norms, solved_norms, weights, self.expert_strength_power,
+                fallback_weights=fallback, stats=stats,
             )
+            self._strength_fallback_weights += int(stats.get("fallback_weights", 0))
+            self._strength_zero_weight_experts += int(stats.get("zero_weight_experts", 0))
+
             for idx, expert in enumerate(expert_ids):
                 scale = float(scales[idx])
                 for group in experts[expert]:
@@ -318,25 +392,81 @@ class ExpertCRAFT(CRAFT):
 
                 norm = float(solved_norms[idx])
                 records.append((
-                    self._strength_round if round_t is None else int(round_t),
-                    layer + 1, expert, float(strength[idx]), scale,
+                    round_index, layer + 1, expert, self.expert_strength_weight,
+                    self.expert_strength_power, float(strength[idx]), scale,
                     norm, scale * norm,
+                    int(stats.get("fallback_weights", 0)),
+                    int(float(strength[idx]) == 0.0),
                 ))
+
+            energy_before = float(np.sum(solved_norms ** 2))
+            energy_after = float(np.sum((scales * solved_norms) ** 2))
+            ratio = energy_after / energy_before if energy_before > 0 else 1.0
+            if not np.isfinite(ratio):
+                self._strength_zero_energy_layers += 1
+                ratio = 1.0
+            summary_rows.append((
+                round_index, layer + 1, energy_before, energy_after, ratio,
+                int(stats.get("fallback_weights", 0)),
+                int(stats.get("zero_weight_experts", 0)),
+                int(stats.get("zero_update_experts", 0)),
+            ))
         self._strength_round += 1
 
-        # Compact diagnostic: 12 rows/round, independent of full CRAFT diagnostics.
+        # Compact diagnostics: 12 rows/round plus one row per layer, both
+        # independent of the full CRAFT diagnostics.
         dir_res = getattr(self.cfg, "dir_res", None)
         if dir_res:
-            path = os.path.join(dir_res, "expert_strength.csv")
-            new_file = not os.path.exists(path)
-            with open(path, "a", newline="") as fh:
-                writer = csv.writer(fh)
-                if new_file:
-                    writer.writerow([
-                        "round", "block", "expert", "relative_strength", "scale",
-                        "craft_norm", "calibrated_norm",
-                    ])
-                writer.writerows(records)
+            self._append_records(
+                os.path.join(dir_res, "expert_strength.csv"),
+                [
+                    "round", "block", "expert", "weight_mode", "power",
+                    "relative_strength", "scale", "craft_norm", "calibrated_norm",
+                    "fallback_weight_clients", "zero_strength",
+                ],
+                records,
+            )
+            self._append_records(
+                os.path.join(dir_res, "expert_strength_summary.csv"),
+                [
+                    "round", "block", "energy_before", "energy_after", "energy_ratio",
+                    "fallback_weight_clients", "zero_weight_experts", "zero_update_experts",
+                ],
+                summary_rows,
+            )
+
+        every = int(getattr(self.cfg, "save_freq", 25) or 25)
+        if every > 0 and (round_index == 0 or (round_index + 1) % every == 0):
+            self._log_strength_summary(round_index)
+
+    def _append_records(self, path, header, rows) -> None:
+        """Append ``rows`` to a CSV, writing ``header`` for a fresh file."""
+        if not rows:
+            return
+        new_file = not os.path.exists(path)
+        with open(path, "a", newline="") as fh:
+            writer = csv.writer(fh)
+            if new_file:
+                writer.writerow(header)
+            writer.writerows(rows)
+
+    def _log_strength_summary(self, round_index: int) -> None:
+        """Log the cumulative calibration anomalies (one line per save_freq)."""
+        line = (
+            f"[strength] round {round_index:>4d} | weight {self.expert_strength_weight} | "
+            f"power {self.expert_strength_power:g} | fallback weights "
+            f"{self._strength_fallback_weights} | zero-strength experts "
+            f"{self._strength_zero_weight_experts} | zero-energy layers "
+            f"{self._strength_zero_energy_layers}"
+        )
+        dir_res = getattr(self.cfg, "dir_res", None)
+        if dir_res:
+            try:
+                get_logger(dir_res).info(line)
+                return
+            except OSError:
+                pass
+        print(line, flush=True)
 
     def _diagnostic_group_meta(self, group_key: str) -> tuple:
         """Map an expert group key to ``(block_number, expert, tensor_name)``."""
@@ -584,6 +714,7 @@ class ExpertCRAFT(CRAFT):
         )
         lines.append(f"expert rho mode: {self.expert_rho_mode}")
         lines.append(f"expert strength power: {self.expert_strength_power:g}")
+        lines.append(f"expert strength weight: {self.expert_strength_weight}")
         for group in self.groups:
             tag = "CRAFT" if group["is_expert"] else "FedAvg"
             lines.append(f"  [{tag:>6s}] {group['key']:<44s} {group['numel']:>10,d}")

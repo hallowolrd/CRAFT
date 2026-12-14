@@ -110,6 +110,18 @@ def load_cfg(arg):
         raise ValueError("expert_strength_power > 0 requires alg=expert_craft.")
     cfg.expert_strength_power = strength_power
 
+    # Weighting of the strength estimate; independent of expert_rho_mode (which
+    # keeps selecting the CRAFT alignment target).
+    strength_weight = str(
+        getattr(cfg, "expert_strength_weight", "sample_count") or "sample_count"
+    ).lower()
+    if strength_weight not in {"sample_count", "activation_count"}:
+        raise ValueError(
+            f"Unsupported expert_strength_weight: {strength_weight}. "
+            "Supported: sample_count, activation_count."
+        )
+    cfg.expert_strength_weight = strength_weight
+
     cfg_protocol = str(getattr(cfg, "data_protocol", "") or "").lower()
     if cfg_protocol and cfg_protocol not in SUPPORTED_PROTOCOLS:
         raise ValueError(

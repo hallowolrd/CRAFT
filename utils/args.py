@@ -49,6 +49,14 @@ def args_parser(cfg_file="config.yaml"):
         "0.5 (square root), 1 (linear), default 0",
     )
     args.add_argument(
+        "--expert_strength_weight", type=str,
+        choices=["sample_count", "activation_count"],
+        help="weighting of the expert strength estimate used by the amplitude "
+        "calibration: 'sample_count' (client training images, default) or "
+        "'activation_count' (tokens this client routed to that expert). "
+        "Independent of --expert_rho_mode, which stays the CRAFT target.",
+    )
+    args.add_argument(
         "--dump_rounds",
         type=str,
         help="comma separated rounds whose global model and client uploads are saved "

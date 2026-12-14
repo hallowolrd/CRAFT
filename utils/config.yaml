@@ -23,6 +23,10 @@ server_lr: 0.1 # server-side learning rate
 expert_rho_mode: sample_count
 # Post-CRAFT same-layer expert amplitude calibration (0 = original CRAFT).
 expert_strength_power: 0.0
+# Weighting of the expert strength estimate above: sample_count = client train
+# images (historical), activation_count = tokens this client routed to the
+# expert. Independent of expert_rho_mode, which stays the CRAFT target.
+expert_strength_weight: sample_count
 # WoLF-IMQ expert weighting (expert_wolf_imq_fedavg only):
 # beta = EMA decay of each client's four-expert routing-frequency history,
 # imq_c = scale c in q = 1 / (1 + (|f - ema| / c)^2).

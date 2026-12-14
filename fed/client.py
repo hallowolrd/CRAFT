@@ -7,6 +7,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from fed.dataset import DatasetSplit
+from fed.expert_strength import EXPERT_STRENGTH_WEIGHTS as _STRENGTH_WEIGHTS
 from fed.federate import move_batch_to_device
 from fed.craft_diagnostics import clear_current_labels, set_current_labels
 from fed.switch_vit import MoEFFN
@@ -15,6 +16,11 @@ from fed.switch_vit import MoEFFN
 # train-image weighting; "activation_count" weights each expert group by the
 # number of tokens that client actually dispatched to that layer/expert.
 EXPERT_RHO_MODES = ("sample_count", "activation_count")
+
+# Weighting schemes for the server-side expert strength estimate of the
+# amplitude calibration (expert_strength_power > 0). They are independent of
+# ``expert_rho_mode``: the CRAFT alignment target keeps using sample counts.
+EXPERT_STRENGTH_WEIGHTS = _STRENGTH_WEIGHTS
 
 # Algorithms that always aggregate their expert groups by dispatch counts, so the
 # client-side counting path must be on regardless of ``expert_rho_mode``.
@@ -31,6 +37,26 @@ def resolve_expert_rho_mode(cfg):
             f"Unsupported expert_rho_mode: {mode}. Supported: {EXPERT_RHO_MODES}."
         )
     return mode
+
+
+def resolve_expert_strength_weight(cfg):
+    """Return the validated strength-weighting mode of the amplitude calibration."""
+    mode = str(
+        getattr(cfg, "expert_strength_weight", "sample_count") or "sample_count"
+    ).lower()
+    if mode not in EXPERT_STRENGTH_WEIGHTS:
+        raise ValueError(
+            f"Unsupported expert_strength_weight: {mode}. "
+            f"Supported: {EXPERT_STRENGTH_WEIGHTS}."
+        )
+    return mode
+
+
+def strength_uses_activation_counts(cfg):
+    """Return True when the strength estimate needs this round's token counts."""
+    if float(getattr(cfg, "expert_strength_power", 0.0) or 0.0) <= 0:
+        return False
+    return resolve_expert_strength_weight(cfg) == "activation_count"
 
 
 def federated_diagnostics_enabled(cfg):
@@ -73,6 +99,8 @@ def needs_activation_counts(cfg):
     if federated_diagnostics_enabled(cfg):
         return True
     if craft_diagnostics_enabled(cfg):
+        return True
+    if strength_uses_activation_counts(cfg):
         return True
     if resolve_expert_rho_mode(cfg) == "activation_count":
         return True
