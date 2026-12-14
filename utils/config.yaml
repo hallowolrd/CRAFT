@@ -38,6 +38,12 @@ wolf_imq_c: 0.1
 # changes the aggregation, only the tables.
 log_expert_dispatch: true
 
+# Comprehensive expert CRAFT diagnostics (opt-in; no algorithm change).
+comprehensive_diagnostics: false
+diagnostic_interval: 25 # held-out client update probes, all other tables every round
+diagnostic_folds: 5 # up to five disjoint held-out groups per probe
+diagnostic_memory: 20 # max number of valid fresh historical directions per group
+
 # client side parameters
 lr: 0.01 # client-side learning rate
 lr_decay: 0.999 # learning rate decay for client optimizers, applied per round
@@ -54,3 +60,4 @@ device: cuda # cuda or cpu or mps
 plot: 1 # plot or not
 results_root: null # default to ./results under the code root
 dataset_root: null # defaults to ./dataset under the code root
+

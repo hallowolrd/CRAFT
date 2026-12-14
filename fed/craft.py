@@ -109,6 +109,7 @@ class CRAFT:
         group_meta: Optional[Tuple[int, int, str]] = None,
         client_ids: Optional[Sequence[int]] = None,
         activation_counts: Optional[Sequence[int]] = None,
+        geometry_out: Optional[dict] = None,
     ) -> torch.Tensor:
         """
         Solve the CRAFT projection problem for one layer group.
@@ -182,9 +183,11 @@ class CRAFT:
             return usable_updates[0]
 
         projection_residual = usable_client_weights - update_directions @ reference_direction
-        layer_update = (
-            reference_direction + torch.linalg.pinv(update_directions) @ projection_residual
-        )
+        pinv = torch.linalg.pinv(update_directions)
+        layer_update = reference_direction + pinv @ projection_residual
+        if geometry_out is not None:
+            geometry_out.update(U=update_directions, pinv=pinv, mask=usable_client_mask,
+                                rho=usable_client_weights, history=reference_direction)
 
         self._record_group_diagnostics(
             group_key=group_key,
@@ -454,3 +457,4 @@ class _StateTensorSpec:
     name: str
     shape: Tuple[int, ...]
     numel: int
+

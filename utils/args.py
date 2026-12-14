@@ -106,6 +106,14 @@ def args_parser(cfg_file="config.yaml"):
         help="comma separated rounds whose FedAvg diagnostics are recorded, "
         "e.g. '0,1,25,50,100,250,500'",
     )
+    args.add_argument("--comprehensive_diagnostics", type=str2bool,
+                      help="read-only comprehensive expert diagnostics for expert_craft")
+    args.add_argument("--diagnostic_interval", type=int,
+                      help="interval for leave-client-out probes (default 25)")
+    args.add_argument("--diagnostic_folds", type=int,
+                      help="number of disjoint held-out folds per probe (default 5)")
+    args.add_argument("--diagnostic_memory", type=int,
+                      help="number of historical fresh updates retained per group (default 20)")
     args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
     args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
 
@@ -124,3 +132,4 @@ def str2bool(str):
         return False
     else:
         raise argparse.ArgumentTypeError("Boolean value expected.")
+

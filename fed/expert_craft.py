@@ -86,6 +86,10 @@ class ExpertCRAFT(CRAFT):
         self._strength_zero_energy_layers = 0
         self._build_groups()
         self._log_group_summary()
+        self.comprehensive = None
+        if bool(getattr(cfg, "comprehensive_diagnostics", False)):
+            from fed.comprehensive_diagnostics import ComprehensiveDiagnostics
+            self.comprehensive = ComprehensiveDiagnostics(cfg, self)
 
     # ------------------------------------------------------------------ setup
     def _build_groups(self) -> None:
@@ -208,6 +212,8 @@ class ExpertCRAFT(CRAFT):
         dispatch_counts = res_clients.get("expert_token_counts")
         calibrate = self.expert_strength_power > 0
         raw_group_norms = {}
+        if self.comprehensive is not None:
+            self.comprehensive.begin(res_clients, selected_client_ids)
         for group_id in self.expert_group_ids:
             group = self.groups[group_id]
             group_client_updates = self._stack_group_updates(
@@ -235,6 +241,7 @@ class ExpertCRAFT(CRAFT):
                     like=group_client_updates,
                 )
             previous_layer_update = self.previous_expert_updates.get(group["key"])
+            geometry = {} if self.comprehensive is not None else None
             layer_update = self._solve_layer_group_update(
                 layer_client_updates=group_client_updates,
                 selected_client_weights=selected_client_weights,
@@ -243,7 +250,11 @@ class ExpertCRAFT(CRAFT):
                 group_meta=self._diagnostic_group_meta(group["key"]),
                 client_ids=selected_client_ids,
                 activation_counts=self._group_activation_counts(group["key"], dispatch_counts, selected_client_ids),
+                geometry_out=geometry,
             )
+            if self.comprehensive is not None:
+                self.comprehensive.group(group, group_client_updates, selected_client_weights,
+                                         previous_layer_update, layer_update, geometry, current_state)
             del group_client_updates
             next_history[group["key"]] = layer_update.detach().clone()
 
@@ -284,6 +295,8 @@ class ExpertCRAFT(CRAFT):
         if rho_token_counts is not None:
             self._log_activation_summary(rho_token_counts, selected_client_ids)
 
+        if self.comprehensive is not None:
+            self.comprehensive.finish(server, current_state, next_state)
         apply_model_state(server.model, next_state)
         server.state = server.model.state_dict()
 
@@ -753,3 +766,4 @@ def expert_group_keys(model: torch.nn.Module) -> List[str]:
             if key not in keys:
                 keys.append(key)
     return keys
+

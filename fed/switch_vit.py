@@ -72,6 +72,8 @@ class MoEFFN(nn.Module):
         # client only when the diagnostics are on; the forward maths is identical.
         self.collect_route_classes = False
         self.route_class_counts = None
+        # Optional [CLS/patch, count/gate mass, expert, class] on CPU.
+        self.diagnostic_routes = None
 
     def reset_dispatch_counts(self) -> None:
         """Clear the per-expert dispatch counters."""
@@ -130,6 +132,16 @@ class MoEFFN(nn.Module):
                 self.route_class_counts[expert_id] += histogram.to(
                     self.route_class_counts.device
                 )[: self.route_class_counts.shape[1]]
+                if self.diagnostic_routes is not None:
+                    # Detached CPU accumulation; never changes the routing graph.
+                    cls = labels[b_idx].detach().cpu()
+                    patch = (n_idx != 0).detach().cpu()
+                    gate = weights.detach().float().cpu()
+                    for part, mask in enumerate((~patch, patch)):
+                        c = cls[mask]
+                        width = self.diagnostic_routes.shape[-1]
+                        self.diagnostic_routes[part, 0, expert_id] += torch.bincount(c, minlength=width)
+                        self.diagnostic_routes[part, 1, expert_id] += torch.bincount(c, weights=gate[mask], minlength=width)
 
         self.last_token_count = int(batch * num_tokens)
         self.last_dispatch_count = dispatched
@@ -261,3 +273,4 @@ def _init_module(module: nn.Module) -> None:
 def build_switch_vit(cfg) -> SwitchViT:
     """Build the SwitchViT model described by ``cfg``."""
     return SwitchViT(cfg)
+

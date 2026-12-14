@@ -22,6 +22,8 @@ class Server:
     def __init__(self, cfg):
         """Initialize the server with the global model."""
         self.cfg = cfg
+        if bool(getattr(cfg, "comprehensive_diagnostics", False)) and cfg.alg != "expert_craft":
+            raise ValueError("comprehensive_diagnostics is supported only for expert_craft")
         self.model = init_model(cfg)
         self.state = self.model.state_dict()
         if cfg.alg == "craft":
@@ -54,7 +56,7 @@ class Server:
             self.diagnostics = FedAvgDiagnostics(cfg, self.state)
         # Read-only CRAFT diagnostics: attached to any CRAFT-based algorithm.
         self.craft_diagnostics = None
-        if isinstance(self.algorithm, CRAFT) and bool(getattr(cfg, "craft_diagnostics", False)):
+        if isinstance(self.algorithm, CRAFT) and (bool(getattr(cfg, "craft_diagnostics", False)) or bool(getattr(cfg, "comprehensive_diagnostics", False))):
             self.craft_diagnostics = CRAFTDiagnostics(cfg)
             self.algorithm.diagnostics = self.craft_diagnostics
 
@@ -107,3 +109,4 @@ class Server:
 
         apply_model_state(self.model, next_state)
         self.state = self.model.state_dict()
+

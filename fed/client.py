@@ -77,7 +77,7 @@ CRAFT_ALGS = ("craft", "expert_craft", "shared_craft", "router_craft", "router_e
 
 def craft_diagnostics_enabled(cfg):
     """Return True when the CRAFT diagnostics are switched on for this run."""
-    if not bool(getattr(cfg, "craft_diagnostics", False)):
+    if not (bool(getattr(cfg, "craft_diagnostics", False)) or bool(getattr(cfg, "comprehensive_diagnostics", False))):
         return False
     return str(getattr(cfg, "alg", "")).lower() in CRAFT_ALGS
 
@@ -196,6 +196,11 @@ class Clients:
             res_clients["round"] = int(round_t)
             res_clients["expert_class_counts"] = {}
 
+        comprehensive = bool(getattr(self.cfg, "comprehensive_diagnostics", False))
+        if comprehensive:
+            from fed.comprehensive_diagnostics import ClientMeasurements
+            res_clients["comprehensive_clients"] = {}
+
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
@@ -203,6 +208,7 @@ class Clients:
                 enable_dispatch_counting(model_i, True)
             if collect_craft_diag:
                 enable_route_class_counting(model_i, int(getattr(self.cfg, "num_classes", 10)))
+            measurements = ClientMeasurements(model_i, self.cfg.num_classes) if comprehensive else None
             dataset_i = DatasetSplit(self.datasets, client_i)
             data_loader = init_data_loader(self.cfg, dataset_i)
             optimizer = init_optimizer(self.cfg, model_i, round_t)
@@ -217,6 +223,8 @@ class Clients:
                     pred = model_i(data)
                     loss = model_i.loss(pred, labels)
                     loss.backward()
+                    if measurements is not None:
+                        measurements.observe(labels, loss)
                     optimizer.step()
             if collect_craft_diag:
                 clear_current_labels()
@@ -230,6 +238,8 @@ class Clients:
                 disable_route_class_counting(model_i)
             if collect_diag:
                 res_clients["sample_counts"][client_i] = int(len(dataset_i))
+            if measurements is not None:
+                res_clients["comprehensive_clients"][client_i] = measurements.finish()
             res_clients["models"][client_i] = model_i.state_dict()
         res_clients["selected_clients"] = selected_clients
         return res_clients
@@ -280,3 +290,4 @@ def resolve_round_lr(cfg, t):
         decay_step = max(int(t) - 1, 0)
         return cfg.lr * np.power(decay_base, decay_step)
     return cfg.lr
+

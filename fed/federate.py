@@ -136,6 +136,10 @@ def prepare(cfg, clients, server, dataset):
             "(experts -> craft_expert_diagnostics.csv, clients -> "
             "craft_client_diagnostics.csv, routing -> craft_route_class.csv)"
         )
+    comprehensive = getattr(getattr(server, "algorithm", None), "comprehensive", None)
+    if comprehensive is not None:
+        log.info("[comprehensive-diag] enabled -> diagnostics/comprehensive/ | "
+                 "leave-current-client-out update proxy; no additional validation data")
     return res_dict, res_path, log
 
 
@@ -343,3 +347,4 @@ def cal_client_test_accu(cfg, model, dataset):
         client_test = DatasetSplit(dataset, client_i, split="test")
         client_accus[client_i] = cal_accu(cfg, model, client_test)
     return client_accus
+
