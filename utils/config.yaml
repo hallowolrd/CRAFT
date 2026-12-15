@@ -61,3 +61,12 @@ plot: 1 # plot or not
 results_root: null # default to ./results under the code root
 dataset_root: null # defaults to ./dataset under the code root
 
+
+# Route-conditional variance diagnostics (read-only, main_train_moe.py).
+route_vr_diagnostics: false
+route_vr_scope: fc2
+route_vr_beta: 0.9
+route_vr_pair_interval: 5
+route_vr_probe_rounds: "100,250,400"
+route_vr_repeats: 30
+route_vr_probe_lr: 1.0

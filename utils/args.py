@@ -114,6 +114,15 @@ def args_parser(cfg_file="config.yaml"):
                       help="number of disjoint held-out folds per probe (default 5)")
     args.add_argument("--diagnostic_memory", type=int,
                       help="number of historical fresh updates retained per group (default 20)")
+    args.add_argument("--route_vr_diagnostics", type=str2bool,
+                      help="read-only route-pair and partial-participation variance diagnostics")
+    args.add_argument("--route_vr_scope", choices=["fc2", "all"],
+                      help="diagnostic scope: FC2 or complete expert FFN (default fc2)")
+    args.add_argument("--route_vr_beta", type=float, help="EMA decay of route exposure/update sufficient statistics")
+    args.add_argument("--route_vr_pair_interval", type=int, help="pairwise geometry interval; other online metrics every round")
+    args.add_argument("--route_vr_probe_rounds", type=str, help="pre-aggregate rounds for isolated full-population probe (comma separated)")
+    args.add_argument("--route_vr_repeats", type=int, help="number of shared random cohorts per probe")
+    args.add_argument("--route_vr_probe_lr", type=float, help="raw expert delta step in shadow probe models, not CRAFT server_lr")
     args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
     args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
 

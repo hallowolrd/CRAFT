@@ -173,33 +173,38 @@ class Clients:
         self.device = cfg.device
         self.datasets = dataset
 
-    def local_update(self, model_server, selected_clients, round_t):
+    def local_update(self, model_server, selected_clients, round_t, shadow=False):
         """Run local training for each selected client and collect their updates."""
         selected_clients = [int(i) for i in selected_clients]
         res_clients = {"models": {}}
         # Activation-frequency rho only needs the per-round dispatch counts, so
         # the counting path stays off for the sample-count baseline.
-        collect_activation = needs_activation_counts(self.cfg)
+        collect_activation = not shadow and needs_activation_counts(self.cfg)
         if collect_activation:
             res_clients["expert_token_counts"] = {}
         # The FedAvg diagnostics need the round index and the true per-client
         # sample count to reproduce the aggregation weights; both are refused by
         # ``_aggregate_fedavg`` otherwise.  Nothing else changes.
-        collect_diag = federated_diagnostics_enabled(self.cfg)
+        collect_diag = not shadow and federated_diagnostics_enabled(self.cfg)
         if collect_diag:
             res_clients["round"] = int(round_t)
             res_clients["sample_counts"] = {}
         # CRAFT diagnostics need the round index and, per round, how many tokens
         # of each class reached each expert.
-        collect_craft_diag = craft_diagnostics_enabled(self.cfg)
+        collect_craft_diag = not shadow and craft_diagnostics_enabled(self.cfg)
         if collect_craft_diag:
             res_clients["round"] = int(round_t)
             res_clients["expert_class_counts"] = {}
 
-        comprehensive = bool(getattr(self.cfg, "comprehensive_diagnostics", False))
+        comprehensive = not shadow and bool(getattr(self.cfg, "comprehensive_diagnostics", False))
         if comprehensive:
             from fed.comprehensive_diagnostics import ClientMeasurements
             res_clients["comprehensive_clients"] = {}
+
+        route_vr = not shadow and bool(getattr(self.cfg, "route_vr_diagnostics", False))
+        if route_vr:
+            from fed.route_pair_collector import RoutePairCollector
+            res_clients["route_pair_clients"] = {}
 
         # Local training for each selected client.
         for client_i in selected_clients:
@@ -212,6 +217,9 @@ class Clients:
             dataset_i = DatasetSplit(self.datasets, client_i)
             data_loader = init_data_loader(self.cfg, dataset_i)
             optimizer = init_optimizer(self.cfg, model_i, round_t)
+            pair_collector = RoutePairCollector(
+                model_i, self.cfg.route_vr_scope, optimizer.param_groups[0]["lr"]
+            ) if route_vr else None
             for _ in range(int(self.cfg.E)):  # Number of local epochs.
                 for batch in data_loader:
                     data, labels = move_batch_to_device(batch, self.device)
@@ -240,6 +248,8 @@ class Clients:
                 res_clients["sample_counts"][client_i] = int(len(dataset_i))
             if measurements is not None:
                 res_clients["comprehensive_clients"][client_i] = measurements.finish()
+            if pair_collector is not None:
+                res_clients["route_pair_clients"][client_i] = pair_collector.finish()
             res_clients["models"][client_i] = model_i.state_dict()
         res_clients["selected_clients"] = selected_clients
         return res_clients

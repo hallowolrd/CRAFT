@@ -122,6 +122,12 @@ def FL_train_timed(cfg, server, clients, dataset):
     if wanted_dumps:
         log.info(f"will snapshot rounds {sorted(wanted_dumps)}")
     csv_rows = []
+    route_vr = None
+    if bool(getattr(cfg, "route_vr_diagnostics", False)):
+        from fed.route_vr_diagnostics import RouteVRDiagnostics
+        route_vr = RouteVRDiagnostics(cfg, server.model)
+        log.info("[route-vr] read-only diagnostics -> diagnostics/route_variance/ | "
+                 f"scope={cfg.route_vr_scope}, probe rounds={sorted(route_vr.wanted)}")
 
     for t in range(0, cfg.T + 1):
         phase_start = time.perf_counter()
@@ -137,6 +143,9 @@ def FL_train_timed(cfg, server, clients, dataset):
 
         # Per-expert token dispatch of this round (appended before aggregation).
         record_dispatch(clients, res_clients, t)
+
+        if route_vr is not None:
+            route_vr.before_aggregate(t, server, clients, res_clients, dataset, log)
 
         aggregate_start = time.perf_counter()
         server.aggregate(res_clients)

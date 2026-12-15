@@ -117,6 +117,12 @@ class MoEFFN(nn.Module):
             # Raw softmax probability of this expert for the routed tokens.
             weights = (topk_prob * selected.to(topk_prob.dtype)).sum(dim=-1)[b_idx, n_idx]
             tokens = x[b_idx, n_idx]
+            observer = getattr(self, "route_pair_observer", None)
+            if observer is not None:
+                # Top-2 indices are unique; the other routed expert is the sum
+                # minus this expert. Observer reads detached values only.
+                other = topk_idx[b_idx, n_idx].sum(dim=-1) - expert_id
+                observer(expert_id, other, weights, batch)
             expert_out = self.experts[expert_id](tokens) * weights.unsqueeze(-1)
             out = out.index_put((b_idx, n_idx), expert_out, accumulate=True)
             dispatched += int(tokens.shape[0])
