@@ -351,6 +351,11 @@ def args_parser():
         help="run directory name under output_dir (default: auto = algorithm name)",
     )
     args.add_argument("--alg", type=str, help="FL algorithm (overridden by the entry script)")
+    args.add_argument("--expert_diagnostics", type=str2bool, help="Opt in to Top-2 ExpertCRAFT probes")
+    args.add_argument("--diag_every", type=int, help="Functional probe interval (default 10)")
+    args.add_argument("--diag_images", type=int, help="Training images per probe split (default 256)")
+    args.add_argument("--diag_cap", type=int, help="Maximum tokens per pair (default 512)")
+    args.add_argument("--diag_min", type=int, help="Minimum tokens per pair (default 8)")
     args.add_argument("--server_lr", type=float, help="server-side CRAFT update scale")
     args.add_argument("--bs", type=int, help="size of local mini-batches")
     args.add_argument("--E", type=int, help="number of epochs")
@@ -886,6 +891,8 @@ class MoEFFN(nn.Module):
         probs = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
         topk_prob, topk_idx = torch.topk(probs, self.top_k, dim=-1)
 
+        if getattr(self, "route_observer", None) is not None:
+            self.route_observer(topk_idx)
         out = x.new_zeros(x.shape)
         dispatched = 0
         for expert_id in range(self.num_experts):
@@ -1180,6 +1187,8 @@ class Clients:
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
+            if getattr(self, "diagnostics", None) is not None:
+                self.diagnostics.observe(model_i, client_i)
             if collect_activation:
                 enable_dispatch_counting(model_i, True)
             dataset_i = DatasetSplit(self.datasets, client_i)
@@ -1463,6 +1472,10 @@ def _round_dispatch_stats(res_clients) -> dict:
 def FL_train(cfg, server, clients, dataset):
     """Run the complete federated learning training loop."""
     log = prepare(cfg, clients, server, dataset)
+    diagnostics = None
+    if getattr(cfg, "expert_diagnostics", False):
+        from expert_diagnostics import Diagnostics
+        diagnostics = clients.diagnostics = Diagnostics(cfg, dataset, server.model)
     train_start_time = time.time()
     log.info(f"\n-----Start training ({cfg.device})-----")
     round_results = []
@@ -1484,7 +1497,11 @@ def FL_train(cfg, server, clients, dataset):
         moe_stats = _round_dispatch_stats(res_clients) if dispatch_logging_enabled(cfg) else {}
 
         # Aggregate client updates into the global model.
+        if diagnostics is not None:
+            diagnostics.before(t, server, res_clients)
         server.aggregate(res_clients)
+        if diagnostics is not None:
+            diagnostics.after(t, server, res_clients)
 
         # Score the global model on the official 10,000-image test split.
         run_time = (time.time() - train_start_time) / 60
