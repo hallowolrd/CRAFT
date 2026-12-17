@@ -1,0 +1,2341 @@
+"""CRAFT federated learning 公共基础模块。
+
+负责统一配置管理、数据处理、SwitchViT 模型构建、客户端本地训练、服务端协调、
+训练循环、日志记录、结果落盘，以及 CRAFT 投影求解器等公共聚合原语。
+具体专家聚合策略放在同目录下的算法文件里，通过 ``base.main(...)`` 注入。
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import csv
+import hashlib
+import io
+import json
+import logging
+import os
+import random
+import re
+import sys
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pytz
+import torch
+import torch.nn as nn
+from omegaconf import OmegaConf
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset, Subset
+from torchvision import datasets, transforms
+
+# ============================================================================
+# 0. 默认配置与公共常量
+# ============================================================================
+
+# 默认实验配置（所有键保持扁平，便于 cfg yaml 和命令行覆盖）。
+DEFAULT_CONFIG = {
+    # ---- 实验运行 ----
+    "seed": 77,
+    "T": 500,
+    "device": "cuda",
+    "output_dir": "outputs",
+    "run_name": "auto",  # auto = 算法名；重名自动加 _v2/_v3
+    "log_clients": True,
+    "save_freq": 25,
+
+    # ---- 算法 / 数据集 / 模型 ----
+    "alg": "craft",  # 运行时由算法入口脚本覆盖
+    "dataset": "cifar10",
+    "model": "switch_vit",
+    "data_protocol": "cifar10_official",
+    "server_eval_bs": 256,
+    "dataset_root": None,
+
+    # ---- SwitchViT 模型结构 ----
+    "input_size": 32,
+    "patch_size": 4,
+    "in_chans": 3,
+    "dim": 256,
+    "depth": 6,
+    "num_heads": 4,
+    "mlp_ratio": 4.0,
+    "num_experts": 4,
+    "top_k": 2,
+    "moe_layers": [1, 3, 5],  # 0-based，对应第 2/4/6 个 block
+    "capacity_factor": 0.0,
+    "token_dropping": False,
+    "aux_loss_coef": 0.0,
+
+    # ---- 客户端采样与数据划分 ----
+    "m": 200,
+    "frac": 20,
+    "partition": "dir",  # iid 或 dir(dirichlet)
+    "dir_alpha": 0.1,
+    "balance": 0,
+
+    # ---- 服务端聚合 ----
+    "server_lr": 0.1,
+    "shared_server_lr": 1.0,  # expert_craft 非专家参数的 FedAvg 步长
+    "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform (+ *_unnorm 版本)
+    "log_expert_dispatch": True,
+
+    # ---- 客户端本地训练 ----
+    "E": 1,
+    "bs": 20,
+    "lr": 0.005,
+    "lr_decay": 0.999,
+    "lr_schedule": "exp",  # exp 或 cosine
+    "lr_min": 0.0,
+}
+
+CRAFT_ALG = "craft"
+SUPPORTED_ALGS = {
+    CRAFT_ALG,
+    "fedavg",
+    "expert_craft",
+    "expert_act_fedavg",
+}
+# 旧版 cfg 校验：data_protocol 目前只支持官方划分。
+SUPPORTED_PROTOCOLS = {"cifar10_official"}
+
+# 专家 FFN 参数名与 group key 的匹配模式。
+EXPERT_PARAM_PATTERN = re.compile(
+    r"^blocks\.(?P<layer>\d+)\.ffn\.experts\.(?P<expert>\d+)\.fc[12]\.(?:weight|bias)$"
+)
+EXPERT_GROUP_KEY_PATTERN = re.compile(
+    r"^blocks\.(?P<layer>\d+)\.ffn\.experts\.(?P<expert>\d+)\.fc[12]$"
+)
+
+
+# ============================================================================
+# 1. 通用工具（原 utils/utils.py）
+# ============================================================================
+
+
+def _repo_root():
+    """Return the repository root regardless of the current working directory."""
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def set_seed(seed):
+    """Set random seeds for reproducibility across all random number generators."""
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    np.random.seed(seed)
+    random.seed(seed)
+    torch.backends.cudnn.deterministic = True
+
+
+def load_cfg(arg, algorithm_name=None):
+    """Load and merge configuration from multiple sources with hierarchical priority."""
+    arg_cmd = vars(arg)
+
+    def _normalize_dataset_name(raw_dataset):
+        """Normalize dataset names used in this codebase."""
+        if raw_dataset is None:
+            return None
+        return str(raw_dataset).lower()
+
+    def _parse_alg_name(raw_alg):
+        """Normalize algorithm names for config lookup."""
+        if not raw_alg:
+            return ""
+        return str(raw_alg).lower()
+
+    cfg = OmegaConf.create(DEFAULT_CONFIG)
+
+    cfg_path = getattr(arg, "cfg", None)
+    if cfg_path:
+        user_cfg = OmegaConf.load(cfg_path)
+        cfg = OmegaConf.merge(cfg, user_cfg)
+
+    arg_cmd = {k: v for k, v in arg_cmd.items() if v is not None}
+    cfg = OmegaConf.merge(cfg, OmegaConf.create(arg_cmd))
+
+    if getattr(cfg, "dataset", None) is not None:
+        cfg.dataset = _normalize_dataset_name(cfg.dataset)
+
+    supported_datasets = {"cifar10"}
+    if str(getattr(cfg, "dataset", "")).lower() not in supported_datasets:
+        raise ValueError(
+            f"Unsupported dataset: {cfg.dataset}. Supported datasets: cifar10."
+        )
+
+    model_lower = str(getattr(cfg, "model", "")).lower()
+    supported_models = {"switch_vit", "switchvit"}
+    if model_lower not in supported_models:
+        raise ValueError(
+            f"Unsupported model: {cfg.model}. Supported models: switch_vit."
+        )
+
+    if algorithm_name:
+        # 算法入口脚本决定算法名，忽略 cfg / --alg 中的旧值。
+        cfg.alg = _parse_alg_name(algorithm_name)
+    else:
+        cfg_alg = str(getattr(cfg, "alg", "")).lower()
+        cfg_alg_base = _parse_alg_name(cfg_alg)
+        if cfg_alg_base not in SUPPORTED_ALGS:
+            raise ValueError(
+                f"Unsupported algorithm: {cfg.alg}. Supported algorithms: craft, fedavg, "
+                "expert_craft, expert_act_fedavg."
+            )
+        cfg.alg = cfg_alg_base
+
+    cfg_protocol = str(getattr(cfg, "data_protocol", "") or "").lower()
+    if cfg_protocol not in SUPPORTED_PROTOCOLS:
+        raise ValueError(
+            f"Unsupported data protocol: {cfg.data_protocol}. "
+            f"Supported protocols: {', '.join(sorted(SUPPORTED_PROTOCOLS))}."
+        )
+    cfg.data_protocol = cfg_protocol
+
+    return cfg
+
+
+def save_config(cfg, file_name="config_used"):
+    """Save configuration to a YAML file in the run directory."""
+    path = os.path.join(cfg.dir_res, file_name + ".yaml")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    cfg_to_save = OmegaConf.create(OmegaConf.to_container(cfg, resolve=True))
+    for derived_key in ("rho", "sample_weights"):
+        if derived_key in cfg_to_save:
+            del cfg_to_save[derived_key]
+    buffer = io.StringIO()
+    OmegaConf.save(config=cfg_to_save, f=buffer)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("# 实验记录文件：仅用于查看，不作为训练输入配置。\n\n")
+        fh.write(buffer.getvalue())
+
+
+def apply_model_state(model, state):
+    """Copy a state mapping into a model without checkpoint/resume APIs."""
+    current_state = model.state_dict()
+    with torch.no_grad():
+        for key, value in state.items():
+            if key not in current_state:
+                raise KeyError(f"Unexpected model state key: {key}")
+            target = current_state[key]
+            source = value.detach() if torch.is_tensor(value) else torch.as_tensor(value)
+            target.copy_(source.to(device=target.device, dtype=target.dtype))
+
+
+def get_logger(dir_res, log_to_console=True):
+    """Create and configure a dual-output logger for experiment logging."""
+    dir_log = os.path.join(dir_res, "train.log")
+
+    log = logging.getLogger(dir_log)
+    log.setLevel(logging.INFO)
+
+    if log.handlers:
+        log.handlers.clear()
+
+    file_handler = logging.FileHandler(dir_log)
+    file_handler.setFormatter(logging.Formatter("%(message)s"))
+    log.addHandler(file_handler)
+
+    if log_to_console:
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setFormatter(logging.Formatter("%(message)s"))
+        log.addHandler(console_handler)
+
+    log.propagate = False
+
+    return log
+
+
+def get_time_stamp(time_zone="Europe/Berlin"):
+    """Generate a timezone-aware timestamp string for unique experiment identification."""
+    tz = pytz.timezone(time_zone)
+    test_time = datetime.now(tz).strftime("%Y%m%d-%H%M%S-%f")
+    return test_time
+
+
+def _safe_run_name(value):
+    """Convert a run name into a filesystem-friendly directory name."""
+    text = str(value).strip()
+    text = text.replace(".", "p")
+    text = text.replace("-", "m")
+    text = re.sub(r"[^A-Za-z0-9_]+", "_", text)
+    text = re.sub(r"_+", "_", text)
+    text = text.strip("_")
+    return text or "run"
+
+
+def _reserve_run_dir(output_dir, run_name):
+    """Atomically reserve a unique run directory: name, name_v2, name_v3, ..."""
+    os.makedirs(output_dir, exist_ok=True)
+    index = 1
+    while True:
+        candidate = run_name if index == 1 else f"{run_name}_v{index}"
+        run_dir = os.path.join(output_dir, candidate)
+        try:
+            os.mkdir(run_dir)
+        except FileExistsError:
+            index += 1
+            continue
+        return candidate, run_dir
+
+
+def create_folder(cfg):
+    """Create ``outputs/<run_name>/`` for the run (fl_moe style)."""
+    raw_run_name = getattr(cfg, "run_name", "auto")
+    if raw_run_name is None or str(raw_run_name).strip().lower() in {"", "auto", "none", "null"}:
+        legacy_tag = getattr(cfg, "tag", None)
+        raw_run_name = (
+            legacy_tag
+            if legacy_tag is not None and str(legacy_tag).strip() != ""
+            else getattr(cfg, "alg", "run")
+        )
+    run_name = _safe_run_name(raw_run_name)
+    output_dir = getattr(cfg, "output_dir", "outputs") or "outputs"
+    if not os.path.isabs(str(output_dir)):
+        output_dir = os.path.join(_repo_root(), str(output_dir))
+    run_name, run_dir = _reserve_run_dir(str(output_dir), run_name)
+    cfg.run_name = run_name
+    cfg.run_dir = run_dir
+    cfg.dir_res = run_dir
+    cfg.tag = run_name
+    return run_dir
+
+
+def select_device(cfg):
+    """Auto-detect and select the best available compute device."""
+    if torch.cuda.is_available():
+        if "cuda" not in cfg.device:
+            cfg.device = "cuda"
+    elif torch.backends.mps.is_available():
+        cfg.device = "mps"
+    else:
+        cfg.device = "cpu"
+
+
+def get_label(cfg):
+    """Generate a descriptive label string encoding key experiment parameters."""
+    lr = "{:.0e}".format(cfg.lr).replace("e-0", "e-")
+
+    partition = getattr(cfg, "partition", "iid")
+    if partition == "dir":
+        split_tag = f"dir{getattr(cfg, 'dir_alpha', 'na')}"
+    else:
+        split_tag = "iid"
+
+    label = (
+        f"{cfg.dataset}_{cfg.model}_{cfg.alg}_m-{cfg.m}_T-{cfg.T}_"
+        f"{split_tag}_fr-{cfg.frac}_"
+        f"E-{cfg.E}_bs-{cfg.bs}_lr-{lr}"
+    )
+    return label
+
+
+# ============================================================================
+# 2. 命令行参数（原 utils/args.py）
+# ============================================================================
+
+
+def args_parser():
+    """Parse command-line arguments for federated learning experiments."""
+    args = argparse.ArgumentParser()
+
+    args.add_argument("--cfg", default=None, type=str, help="path to the config")
+    args.add_argument(
+        "--output_dir", "--output-dir", dest="output_dir", type=str,
+        help="output root directory (default: outputs)",
+    )
+    args.add_argument(
+        "--run_name", "--run-name", dest="run_name", type=str,
+        help="run directory name under output_dir (default: auto = algorithm name)",
+    )
+    args.add_argument("--alg", type=str, help="FL algorithm (overridden by the entry script)")
+    args.add_argument("--server_lr", type=float, help="server-side CRAFT update scale")
+    args.add_argument("--bs", type=int, help="size of local mini-batches")
+    args.add_argument("--E", type=int, help="number of epochs")
+    args.add_argument("--T", type=int, help="number of training rounds")
+    args.add_argument("--lr", type=float, help="learning rate")
+    args.add_argument("--seed", type=int, help="seed")
+    args.add_argument("--dataset", type=str, help="name of the dataset")
+    args.add_argument("--m", type=int, help="number of users")
+    args.add_argument("--frac", type=float, help="active clients per round")
+    args.add_argument("--partition", type=str, help="data partition: iid or dir (dirichlet)")
+    args.add_argument("--dir_alpha", type=float, help="Dirichlet alpha for non-iid splits")
+    args.add_argument("--balance", type=str2bool, help="balance dataset separation")
+    args.add_argument("--model", type=str, help="name of the model")
+    args.add_argument("--tag", type=str, help="tag for saving")
+    args.add_argument("--debug", type=str2bool, help="debug mode")
+    args.add_argument(
+        "--expert_rho_mode",
+        type=str,
+        choices=[
+            "sample_count",
+            "activation_count",
+            "uniform",
+            "sample_count_unnorm",
+            "activation_count_unnorm",
+            "uniform_unnorm",
+        ],
+        help="rho source for CRAFT alignment targets: 'sample_count' (train images, "
+        "default), 'activation_count' (tokens dispatched to that layer/expert in "
+        "the round), 'uniform' (equal target 1/K for every selected client); "
+        "'*_unnorm' variants use global-share targets that sum to < 1 over selected "
+        "clients (sample_weights n_i/total samples, token count / total tokens of "
+        "all experts in that layer, 1 / total clients m) and the solver does not "
+        "renormalize them after filtering",
+    )
+    args.add_argument(
+        "--log_expert_dispatch",
+        type=str2bool,
+        help="record how many tokens each expert of each MoE block received, every "
+        "round, in summary.json / train.log; default true",
+    )
+    args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
+    args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
+
+    args = args.parse_args()
+    return args
+
+
+def str2bool(str):
+    """Convert a string representation to a boolean value."""
+    if isinstance(str, bool):
+        return str
+
+    if str.lower() in ["yes", "true", "t", "y", "1"]:
+        return True
+    elif str.lower() in ["no", "false", "f", "n", "0"]:
+        return False
+    else:
+        raise argparse.ArgumentTypeError("Boolean value expected.")
+
+
+# ============================================================================
+# 3. 数据集加载与划分（原 fed/dataset.py）
+# ============================================================================
+
+
+def _dataset_root(cfg=None):
+    """Resolve the default dataset cache directory under the repository root."""
+    configured_root = None
+    if cfg is not None:
+        configured_root = getattr(cfg, "dataset_root", None)
+        if configured_root is None:
+            configured_root = getattr(cfg, "data_root", None)
+
+    if configured_root:
+        configured_root = os.path.expandvars(os.path.expanduser(str(configured_root)))
+        if not os.path.isabs(configured_root):
+            configured_root = os.path.join(_repo_root(), configured_root)
+        return os.path.abspath(configured_root)
+
+    return os.path.join(_repo_root(), "dataset")
+
+
+def _resolve_partition(cfg):
+    """Resolve and normalize the partition type from configuration."""
+    partition = str(getattr(cfg, "partition", "") or "").lower()
+    if not partition:
+        partition = "iid"
+    if partition in {"dirichlet", "dir"}:
+        return "dir"
+    if partition in {"iid"}:
+        return "iid"
+    raise ValueError(f"Unknown partition type: {partition}")
+
+
+def _normalize_dataset_name(dataset_name):
+    """Normalize dataset aliases to canonical internal names."""
+    if dataset_name is None:
+        return dataset_name
+    return str(dataset_name).lower()
+
+
+def _as_numpy(array_like):
+    """Convert a tensor or array-like object to a NumPy array."""
+    if torch.is_tensor(array_like):
+        return array_like.cpu().numpy()
+    return np.array(array_like)
+
+
+def _extract_arrays(dataset):
+    """Extract raw data and label arrays from various dataset types."""
+    if isinstance(dataset, Subset):
+        base = dataset.dataset
+        indices = np.asarray(dataset.indices)
+        data, labels = _extract_arrays(base)
+        return data[indices], labels[indices]
+
+    if hasattr(dataset, "data") and hasattr(dataset, "targets"):
+        data = _as_numpy(dataset.data)
+        labels = _as_numpy(dataset.targets)
+        return data, labels.astype(np.int64)
+
+    if hasattr(dataset, "data") and hasattr(dataset, "labels"):
+        data = _as_numpy(dataset.data)
+        labels = _as_numpy(dataset.labels)
+        return data, labels.astype(np.int64)
+
+    raise ValueError("Unsupported dataset type for array extraction.")
+
+
+def _split_iid_indices(labels, num_clients, rng):
+    """Partition data indices with an IID strategy."""
+    indices = np.arange(len(labels))
+    # Shuffle once globally, then split evenly so each client receives a random IID slice.
+    rng.shuffle(indices)
+    splits = np.array_split(indices, num_clients)
+    return {i: np.array(splits[i], dtype=np.int64) for i in range(num_clients)}
+
+
+def _split_dirichlet_indices(
+    labels,
+    num_clients,
+    num_classes,
+    alpha,
+    rng,
+    balance=True,
+    max_retry=200,
+):
+    """Partition data indices with a Dirichlet distribution for non-IID heterogeneity."""
+    min_size = 0
+    num_samples = len(labels)
+    # In balanced mode, aim for at least one sample per class when feasible.
+    raw_min_target = num_classes if balance else 1
+    max_feasible_target = num_samples // max(1, int(num_clients))
+    min_target = min(raw_min_target, max_feasible_target)
+    if min_target < raw_min_target:
+        print(
+            "[Dirichlet][Warn] Requested minimum per-client samples is infeasible; "
+            f"clamped from {raw_min_target} to {min_target}."
+        )
+
+    max_retry = max(1, int(max_retry))
+    attempts = 0
+    best_idx_batch = None
+    best_min_size = -1
+
+    while min_size < min_target and attempts < max_retry:
+        attempts += 1
+        idx_batch = [[] for _ in range(num_clients)]
+
+        for k in range(num_classes):
+            idx_k = np.where(labels == k)[0]
+            rng.shuffle(idx_k)
+
+            # Dirichlet alpha controls label skew; smaller values concentrate a class.
+            proportions = rng.dirichlet(np.repeat(alpha, num_clients))
+
+            if balance:
+                # Downweight clients that already exceed the average target size.
+                proportions = np.array(
+                    [
+                        p * (len(idx_j) < num_samples / num_clients)
+                        for p, idx_j in zip(proportions, idx_batch)
+                    ]
+                )
+                prop_sum = proportions.sum()
+                if prop_sum > 0:
+                    proportions = proportions / prop_sum
+                else:
+                    proportions = np.repeat(1.0 / num_clients, num_clients)
+
+            split_points = (np.cumsum(proportions) * len(idx_k)).astype(int)[:-1]
+
+            idx_split = np.split(idx_k, split_points)
+
+            idx_batch = [idx_j + idx.tolist() for idx_j, idx in zip(idx_batch, idx_split)]
+
+        min_size = min(len(idx_j) for idx_j in idx_batch)
+        if min_size > best_min_size:
+            best_min_size = min_size
+            best_idx_batch = [idx_j.copy() for idx_j in idx_batch]
+
+    if min_size < min_target:
+        if best_idx_batch is not None:
+            idx_batch = best_idx_batch
+            min_size = best_min_size
+
+        if min_target > 0:
+            idx_dict = {i: np.array(idx_batch[i], dtype=np.int64) for i in range(num_clients)}
+            idx_dict = _enforce_min_total_samples_per_client(
+                idx_dict,
+                min_total=min_target,
+                rng=rng,
+            )
+            idx_batch = [idx_dict[i].tolist() for i in range(num_clients)]
+
+    if balance:
+        target = num_samples // num_clients
+        # Trim oversized clients first; trimmed samples are redistributed to small clients.
+        extras = []
+        for i in range(num_clients):
+            idxs = idx_batch[i]
+            if len(idxs) > target:
+                rng.shuffle(idxs)
+                extras.extend(idxs[target:])
+                idx_batch[i] = idxs[:target]
+
+        rng.shuffle(extras)
+
+        for i in range(num_clients):
+            need = target - len(idx_batch[i])
+            if need > 0:
+                take = extras[:need]
+                idx_batch[i] = idx_batch[i] + take
+                extras = extras[need:]
+
+        for i in range(num_clients):
+            if not extras:
+                break
+            idx_batch[i] = idx_batch[i] + [extras.pop()]
+
+    return {i: np.array(idx_batch[i], dtype=np.int64) for i in range(num_clients)}
+
+
+def _enforce_min_total_samples_per_client(client_indices, min_total, rng):
+    """Enforce a hard lower bound on total samples per client."""
+    min_total = int(min_total)
+    if min_total <= 0:
+        return {k: np.asarray(v, dtype=np.int64) for k, v in client_indices.items()}
+
+    client_ids = sorted(client_indices.keys())
+    m = len(client_ids)
+
+    buckets = {}
+    total_samples = 0
+    for cid in client_ids:
+        arr = np.asarray(client_indices[cid], dtype=np.int64).copy()
+        rng.shuffle(arr)
+        buckets[cid] = arr.tolist()
+        total_samples += len(arr)
+
+    required = m * min_total
+    if total_samples < required:
+        raise ValueError(
+            "Hard constraint infeasible: total samples "
+            f"{total_samples} < num_clients * min_total ({m} * {min_total} = {required})."
+        )
+
+    deficits = [cid for cid in client_ids if len(buckets[cid]) < min_total]
+    for cid in deficits:
+        need = min_total - len(buckets[cid])
+        while need > 0:
+            # Always draw from the largest legal donor to preserve the lower bound globally.
+            donor = None
+            donor_size = -1
+            for d in client_ids:
+                size_d = len(buckets[d])
+                if size_d > min_total and size_d > donor_size:
+                    donor = d
+                    donor_size = size_d
+
+            if donor is None:
+                raise RuntimeError(
+                    "Failed to satisfy hard min_total constraint despite sufficient "
+                    "global sample count."
+                )
+
+            movable = len(buckets[donor]) - min_total
+            take = min(need, movable)
+            moved = buckets[donor][-take:]
+            buckets[donor] = buckets[donor][:-take]
+            buckets[cid].extend(moved)
+            need -= take
+
+    return {cid: np.asarray(buckets[cid], dtype=np.int64) for cid in client_ids}
+
+
+class ArrayDataset(Dataset):
+    """PyTorch Dataset wrapper for array-backed vision data with optional transforms."""
+
+    def __init__(self, data, labels, transform=None):
+        """Initialize ArrayDataset with image data, labels, and optional transform."""
+        self.data = data
+        self.labels = labels
+        self.transform = transform
+
+    def __len__(self):
+        """Return the total number of samples in the dataset."""
+        return len(self.labels)
+
+    def __getitem__(self, idx):
+        """Retrieve a single sample by index."""
+        img = self.data[idx]
+        label = int(self.labels[idx])
+        if torch.is_tensor(img):
+            img = img.numpy()
+        if isinstance(img, np.ndarray):
+            if img.ndim == 2:
+                img = Image.fromarray(img.astype("uint8"), "L")
+            else:
+                img = Image.fromarray(img.astype("uint8"))
+        if self.transform:
+            img = self.transform(img)
+        return img, label
+
+
+def _is_official_protocol(cfg):
+    """Return True for the official CIFAR-10 split protocol."""
+    return str(getattr(cfg, "data_protocol", "") or "").lower() == "cifar10_official"
+
+
+def partition_digest(dataset, num_clients):
+    """Return (sha256 hex, total samples) of the client -> train-index assignment."""
+    digest = hashlib.sha256()
+    total = 0
+    train_split = dataset["split_dict"]["train"]
+    for client_id in range(int(num_clients)):
+        idx = np.sort(np.asarray(train_split.get(client_id, []), dtype=np.int64))
+        total += int(idx.size)
+        digest.update(f"{client_id}:".encode("ascii"))
+        digest.update(np.ascontiguousarray(idx, dtype=np.int64).tobytes())
+    return digest.hexdigest(), total
+
+
+def _init_official_cifar10(
+    cfg,
+    dataset_train,
+    dataset_test,
+    trans_train,
+    trans_test,
+    min_total_samples_per_client=20,
+):
+    """Official CIFAR-10 split: 50,000 training images to clients, 10,000 kept on the server."""
+    if str(cfg.dataset).lower() != "cifar10":
+        raise ValueError("data_protocol=cifar10_official requires dataset=cifar10.")
+
+    train_data, train_labels = _extract_arrays(dataset_train)
+    test_data, test_labels = _extract_arrays(dataset_test)
+    if len(train_labels) != 50000 or len(test_labels) != 10000:
+        raise ValueError(
+            "Official CIFAR-10 split expects 50,000 train / 10,000 test images, got "
+            f"{len(train_labels)} / {len(test_labels)}."
+        )
+
+    client_train = ArrayDataset(train_data, train_labels, transform=trans_train)
+    server_test = ArrayDataset(test_data, test_labels, transform=trans_test)
+
+    partition = _resolve_partition(cfg)
+    rng = np.random.default_rng(getattr(cfg, "seed", None))
+    if partition == "iid":
+        split_dict = _split_iid_indices(train_labels, cfg.m, rng)
+    elif partition == "dir":
+        alpha = float(getattr(cfg, "dir_alpha", getattr(cfg, "Diralpha", 0.1)))
+        balance = bool(getattr(cfg, "balance", True))
+        split_dict = _split_dirichlet_indices(
+            train_labels, cfg.m, cfg.num_classes, alpha, rng, balance=balance
+        )
+    else:
+        raise ValueError(f"Unsupported partition: {partition}. Supported partitions: iid, dir.")
+
+    split_dict = _enforce_min_total_samples_per_client(
+        split_dict,
+        min_total=int(min_total_samples_per_client),
+        rng=rng,
+    )
+
+    dataset = {
+        "train": client_train,
+        "test": server_test,
+        "server_test": server_test,
+        "split_dict": {"train": split_dict},
+    }
+
+    cfg.data_train = int(sum(len(v) for v in split_dict.values()))
+    cfg.data_test = int(len(server_test))
+    cfg.sample_weights = cal_sample_weights(cfg, dataset)
+    return dataset
+
+
+def init_dataset(cfg, min_total_samples_per_client=20):
+    """Initialize the official CIFAR-10 split and partition it across clients."""
+    cfg.dataset = _normalize_dataset_name(getattr(cfg, "dataset", None))
+    path = _dataset_root(cfg)
+
+    if cfg.dataset == "cifar10":
+        mean, std = (0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)
+        trans_train = transforms.Compose(
+            [
+                transforms.RandomCrop(32, padding=4),
+                transforms.RandomHorizontalFlip(),
+                transforms.ToTensor(),
+                transforms.Normalize(mean, std),
+            ]
+        )
+        trans_test = transforms.Compose([transforms.ToTensor(), transforms.Normalize(mean, std)])
+        dataset_train = datasets.CIFAR10(root=path, train=True, download=True)
+        dataset_test = datasets.CIFAR10(root=path, train=False, download=True)
+        cfg.num_classes = 10
+
+    else:
+        raise ValueError(
+            f"Invalid dataset: {cfg.dataset}. Supported datasets: cifar10."
+        )
+
+    cfg.data_train = len(dataset_train)
+    cfg.data_test = len(dataset_test)
+
+    if not _is_official_protocol(cfg):
+        raise ValueError(
+            "Only data_protocol='cifar10_official' is supported: 50,000 training images "
+            "are partitioned across clients and the untouched 10,000-image official test "
+            "split is kept on the server."
+        )
+    return _init_official_cifar10(
+        cfg,
+        dataset_train,
+        dataset_test,
+        trans_train,
+        trans_test,
+        min_total_samples_per_client=min_total_samples_per_client,
+    )
+
+
+class DatasetSplit(Dataset):
+    """Lightweight Dataset view exposing only samples belonging to a specific client."""
+
+    def __init__(self, dataset, client_i, split="train"):
+        """Initialize a client-specific dataset view."""
+        client_i = int(client_i)
+        split_dict = dataset.get("split_dict", {})
+        self.dataset = dataset.get(split, dataset.get("train"))
+        if isinstance(split_dict, dict) and split in split_dict:
+            indices = split_dict[split].get(client_i, [])
+        else:
+            indices = split_dict.get(client_i, [])
+        self.indices_i = list(indices)
+
+    def __len__(self):
+        """Return the number of samples belonging to this client."""
+        return len(self.indices_i)
+
+    def __getitem__(self, index):
+        """Retrieve a sample by local index."""
+        data_index = self.indices_i[index]
+        data, label = self.dataset[data_index]
+        return data, label
+
+
+def cal_sample_weights(cfg, dataset):
+    """Calculate normalized per-client sample ratios (generic client weights)."""
+    train_dict = dataset["split_dict"]["train"]
+    total = sum(len(v) for v in train_dict.values())
+    return [(len(train_dict.get(i, [])) / total if total > 0 else 0.0) for i in range(cfg.m)]
+
+
+# ============================================================================
+# 4. 模型定义（原 fed/nets.py）
+# ============================================================================
+
+
+class DenseFFN(nn.Module):
+    """Two-layer GELU feed-forward network used as a dense FFN and as an expert."""
+
+    def __init__(self, dim: int, hidden_dim: int) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(dim, hidden_dim)
+        self.act = nn.GELU()
+        self.fc2 = nn.Linear(hidden_dim, dim)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.act(self.fc1(x)))
+
+
+class MoEFFN(nn.Module):
+    """Top-k mixture-of-experts feed-forward layer with no capacity limit."""
+
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        num_experts: int = 4,
+        top_k: int = 2,
+    ) -> None:
+        super().__init__()
+        if not 0 < top_k <= num_experts:
+            raise ValueError("top_k must be in [1, num_experts].")
+        self.num_experts = int(num_experts)
+        self.top_k = int(top_k)
+        self.router = nn.Linear(dim, num_experts)
+        self.experts = nn.ModuleList(
+            [DenseFFN(dim, hidden_dim) for _ in range(num_experts)]
+        )
+        # Diagnostics filled in by forward(); not part of the parameter set.
+        self.last_token_count = 0
+        self.last_dispatch_count = 0
+        # Per-expert dispatch counters for the activation-frequency rho variant.
+        # They are only accumulated while ``collect_dispatch_counts`` is True, so
+        # the default path performs no extra bookkeeping beyond a bool check.
+        self.collect_dispatch_counts = False
+        self.expert_dispatch_counts = [0] * self.num_experts
+
+    def reset_dispatch_counts(self) -> None:
+        """Clear the per-expert dispatch counters."""
+        for expert_id in range(self.num_experts):
+            self.expert_dispatch_counts[expert_id] = 0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        batch, num_tokens, _ = x.shape
+        logits = self.router(x)
+        # Routing probabilities are computed in FP32 regardless of model dtype.
+        probs = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
+        topk_prob, topk_idx = torch.topk(probs, self.top_k, dim=-1)
+
+        out = x.new_zeros(x.shape)
+        dispatched = 0
+        for expert_id in range(self.num_experts):
+            selected = topk_idx == expert_id  # [B, N, K]
+            token_mask = selected.any(dim=-1)  # [B, N]
+            if not bool(token_mask.any()):
+                continue
+            b_idx, n_idx = token_mask.nonzero(as_tuple=True)
+            # Raw softmax probability of this expert for the routed tokens.
+            weights = (topk_prob * selected.to(topk_prob.dtype)).sum(dim=-1)[b_idx, n_idx]
+            tokens = x[b_idx, n_idx]
+            expert_out = self.experts[expert_id](tokens) * weights.unsqueeze(-1)
+            out = out.index_put((b_idx, n_idx), expert_out, accumulate=True)
+            dispatched += int(tokens.shape[0])
+            if self.collect_dispatch_counts:
+                self.expert_dispatch_counts[expert_id] += int(tokens.shape[0])
+
+        self.last_token_count = int(batch * num_tokens)
+        self.last_dispatch_count = dispatched
+        return out
+
+
+class Block(nn.Module):
+    """Pre-LN transformer block with either a dense FFN or a MoE FFN."""
+
+    def __init__(
+        self,
+        dim: int,
+        num_heads: int,
+        mlp_hidden: int,
+        use_moe: bool,
+        num_experts: int,
+        top_k: int,
+    ) -> None:
+        super().__init__()
+        self.norm1 = nn.LayerNorm(dim)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=dim,
+            num_heads=num_heads,
+            dropout=0.0,
+            bias=True,
+            batch_first=True,
+        )
+        self.norm2 = nn.LayerNorm(dim)
+        if use_moe:
+            self.ffn = MoEFFN(dim, mlp_hidden, num_experts=num_experts, top_k=top_k)
+        else:
+            self.ffn = DenseFFN(dim, mlp_hidden)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm1(x)
+        attn_out, _ = self.attn(h, h, h, need_weights=False)
+        x = x + attn_out
+        x = x + self.ffn(self.norm2(x))
+        return x
+
+
+class SwitchViT(nn.Module):
+    """CIFAR-10 Switch Transformer (ViT backbone with top-2 MoE blocks)."""
+
+    def __init__(self, cfg) -> None:
+        super().__init__()
+        self.ignore_head = bool(getattr(cfg, "ignore_head", False))
+
+        img_size = int(getattr(cfg, "input_size", 32))
+        patch_size = int(getattr(cfg, "patch_size", 4))
+        in_chans = int(getattr(cfg, "in_chans", 3))
+        dim = int(getattr(cfg, "dim", 256))
+        depth = int(getattr(cfg, "depth", 6))
+        num_heads = int(getattr(cfg, "num_heads", 4))
+        mlp_ratio = float(getattr(cfg, "mlp_ratio", 4.0))
+        num_experts = int(getattr(cfg, "num_experts", 4))
+        top_k = int(getattr(cfg, "top_k", 2))
+        num_classes = int(cfg.num_classes)
+        # Blocks 2, 4, 6 (1-indexed) are MoE layers: indices 1, 3, 5.
+        moe_layers = tuple(int(i) for i in getattr(cfg, "moe_layers", (1, 3, 5)))
+
+        if img_size % patch_size != 0:
+            raise ValueError("img_size must be divisible by patch_size.")
+        self.patch_size = patch_size
+        self.num_patches = (img_size // patch_size) ** 2
+        mlp_hidden = int(dim * mlp_ratio)
+
+        self.patch_embed = nn.Conv2d(
+            in_chans, dim, kernel_size=patch_size, stride=patch_size
+        )
+        self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.num_patches + 1, dim))
+
+        self.blocks = nn.ModuleList(
+            [
+                Block(
+                    dim=dim,
+                    num_heads=num_heads,
+                    mlp_hidden=mlp_hidden,
+                    use_moe=layer_id in moe_layers,
+                    num_experts=num_experts,
+                    top_k=top_k,
+                )
+                for layer_id in range(depth)
+            ]
+        )
+
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, num_classes)
+
+        self.apply(_init_module)
+        nn.init.trunc_normal_(self.cls_token, std=0.02)
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.patch_embed(x)
+        x = x.flatten(2).transpose(1, 2)  # [B, num_patches, dim]
+        cls_tokens = self.cls_token.expand(x.shape[0], -1, -1)
+        x = torch.cat((cls_tokens, x), dim=1)  # [B, num_patches + 1, dim]
+        x = x + self.pos_embed
+        for block in self.blocks:
+            x = block(x)
+        x = self.norm(x)
+        return self.head(x[:, 0])
+
+    def moe_layers(self) -> List[MoEFFN]:
+        """Return every MoE FFN module in layer order."""
+        return [m for m in self.modules() if isinstance(m, MoEFFN)]
+
+
+def _init_module(module: nn.Module) -> None:
+    """Apply the specified initialisation, skipping nn.MultiheadAttention."""
+    if isinstance(module, nn.MultiheadAttention):
+        # The attention input/output projections keep PyTorch's default init.
+        return
+    if isinstance(module, (nn.Linear, nn.Conv2d)):
+        nn.init.trunc_normal_(module.weight, std=0.02)
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+        return
+    if isinstance(module, nn.LayerNorm):
+        nn.init.ones_(module.weight)
+        nn.init.zeros_(module.bias)
+        return
+    for child in module.children():
+        _init_module(child)
+
+
+def build_switch_vit(cfg) -> SwitchViT:
+    """Build the SwitchViT model described by ``cfg``."""
+    return SwitchViT(cfg)
+
+
+def init_model(cfg, requires_grad=True):
+    """Initialize the configured model and attach the loss / result directory."""
+    model_name = str(cfg.model).lower()
+    if model_name in {"switch_vit", "switchvit"}:
+        model = build_switch_vit(cfg)
+    else:
+        raise ValueError(f"Invalid model: {cfg.model}. Supported model: switch_vit")
+
+    model.loss = get_loss_func(cfg)
+    cfg.dir_res = create_folder(cfg)
+    get_logger(cfg.dir_res)
+    save_config(cfg)
+
+    model.requires_grad_(requires_grad)
+    return model.to(cfg.device)
+
+
+def get_loss_func(cfg):
+    """Return the classification loss used for local training."""
+    if getattr(cfg, "loss", "cn") != "cn":
+        raise ValueError("Only cross-entropy loss ('cn') is supported.")
+    return nn.CrossEntropyLoss()
+
+
+# ============================================================================
+# 5. 客户端本地训练（原 fed/client.py）
+# ============================================================================
+
+# rho sources accepted by CRAFT. "sample_count" is the original train-image
+# weighting; "activation_count" weights each expert group by the number of
+# tokens that client actually dispatched to that layer/expert; "uniform" gives
+# every selected client the same alignment target 1/K.
+# The "*_unnorm" variants keep global-share target values (each value < 1):
+#   sample_count_unnorm     : n_i / total train samples of all clients
+#   activation_count_unnorm : client-expert tokens / all-expert tokens of that
+#                             MoE layer over selected clients
+#   uniform_unnorm          : 1 / total number of clients m
+# and the projection solver does not renormalize them after filtering zero-update clients.
+EXPERT_RHO_MODES = (
+    "sample_count",
+    "activation_count",
+    "uniform",
+    "sample_count_unnorm",
+    "activation_count_unnorm",
+    "uniform_unnorm",
+)
+UNNORMALIZED_RHO_MODES = (
+    "sample_count_unnorm",
+    "activation_count_unnorm",
+    "uniform_unnorm",
+)
+TOKEN_COUNT_RHO_MODES = ("activation_count", "activation_count_unnorm")
+
+# 需要每轮 token 派发计数的历史算法名（算法也可通过类属性 requires_activation_counts 声明）。
+ACTIVATION_COUNT_ALGS = ("expert_act_fedavg",)
+
+
+def resolve_expert_rho_mode(cfg):
+    """Return the validated expert CRAFT rho source for ``cfg``."""
+    mode = str(getattr(cfg, "expert_rho_mode", "sample_count") or "sample_count").lower()
+    if mode not in EXPERT_RHO_MODES:
+        raise ValueError(
+            f"Unsupported expert_rho_mode: {mode}. Supported: {EXPERT_RHO_MODES}."
+        )
+    return mode
+
+
+def needs_activation_counts(cfg):
+    """Return True when the round needs per-expert token dispatch counts.
+
+    ``log_expert_dispatch`` (on by default) records the counts for every
+    algorithm, so a plain ``fedavg`` run also gets its routing statistics.
+    ``expert_craft`` asks for them through ``expert_rho_mode=activation_count``;
+    ``expert_act_fedavg`` always builds its expert weights from dispatch
+    statistics, so the algorithm name alone is enough to switch counting on
+    even when the logging is disabled.  A new algorithm can set
+    ``requires_activation_counts = True`` on its aggregator class.
+    """
+    if bool(getattr(cfg, "log_expert_dispatch", True)):
+        return True
+    if bool(getattr(cfg, "algorithm_needs_activation_counts", False)):
+        return True
+    if resolve_expert_rho_mode(cfg) in TOKEN_COUNT_RHO_MODES:
+        return True
+    return str(getattr(cfg, "alg", "")).lower() in ACTIVATION_COUNT_ALGS
+
+
+def enable_dispatch_counting(model, enabled):
+    """Toggle per-expert dispatch counting on every MoE layer of ``model``."""
+    for module in model.moe_layers():
+        module.collect_dispatch_counts = bool(enabled)
+        if enabled:
+            module.reset_dispatch_counts()
+
+
+def collect_layer_token_counts(model):
+    """Return ``{block_index: [count per expert]}`` for the last local training.
+
+    Block indices are the ones used in the state-dict names
+    (``blocks.<idx>.ffn.experts.<expert>.fc1``), so they can be matched against
+    the expert CRAFT group keys directly.
+    """
+    counts = {}
+    for name, module in model.named_modules():
+        if not isinstance(module, MoEFFN):
+            continue
+        parts = name.split(".")
+        if len(parts) < 2 or parts[0] != "blocks":
+            raise ValueError(f"Unexpected MoE module path: {name}")
+        counts[int(parts[1])] = list(module.expert_dispatch_counts)
+    return counts
+
+
+class Clients:
+    """Encapsulates all client-side responsibilities for federated learning."""
+
+    def __init__(self, cfg, dataset):
+        """Initialize the Clients object with configuration and shared resources."""
+        self.cfg = cfg
+        self.device = cfg.device
+        self.datasets = dataset
+
+    def local_update(self, model_server, selected_clients, round_t):
+        """Run local training for each selected client and collect their updates."""
+        selected_clients = [int(i) for i in selected_clients]
+        res_clients = {"models": {}, "client_train_metrics": {}}
+        # Activation-frequency rho and the dispatch tables need the per-round
+        # token counts; the counting path stays off for the sample-count baseline.
+        collect_activation = needs_activation_counts(self.cfg)
+        if collect_activation:
+            res_clients["expert_token_counts"] = {}
+
+        # Local training for each selected client.
+        for client_i in selected_clients:
+            model_i = copy.deepcopy(model_server).train()
+            if collect_activation:
+                enable_dispatch_counting(model_i, True)
+            dataset_i = DatasetSplit(self.datasets, client_i)
+            data_loader = init_data_loader(self.cfg, dataset_i)
+            optimizer = init_optimizer(self.cfg, model_i, round_t)
+            train_loss_sum = torch.zeros((), device=self.device)
+            train_correct = torch.zeros((), device=self.device, dtype=torch.long)
+            train_seen = 0
+            for _ in range(int(self.cfg.E)):  # Number of local epochs.
+                for batch in data_loader:
+                    data, labels = move_batch_to_device(batch, self.device)
+                    model_i.zero_grad()
+                    pred = model_i(data)
+                    loss = model_i.loss(pred, labels)
+                    with torch.no_grad():
+                        batch_n = int(labels.shape[0])
+                        train_loss_sum += loss.detach() * batch_n
+                        train_correct += (pred.argmax(dim=1) == labels).sum()
+                        train_seen += batch_n
+                    loss.backward()
+                    optimizer.step()
+            if collect_activation:
+                # Counts are per-round statistics: they are reported next to the
+                # upload and never enter the state dict or a checkpoint.
+                res_clients["expert_token_counts"][client_i] = collect_layer_token_counts(model_i)
+                enable_dispatch_counting(model_i, False)
+            res_clients["models"][client_i] = model_i.state_dict()
+            if train_seen > 0:
+                res_clients["client_train_metrics"][client_i] = {
+                    "train_loss": float(train_loss_sum.item()) / train_seen,
+                    "train_acc": 100.0 * float(train_correct.item()) / train_seen,
+                    "num_samples": int(train_seen),
+                }
+        res_clients["selected_clients"] = selected_clients
+        return res_clients
+
+
+def init_optimizer(cfg, model, t):
+    """Initialize the optimizer for local client training.
+
+    ``momentum`` and ``weight_decay`` default to 0, so configurations that do not
+    set them keep the original plain-SGD behaviour.
+    """
+    lr = resolve_round_lr(cfg, t)
+    momentum = float(getattr(cfg, "momentum", 0.0) or 0.0)
+    weight_decay = float(getattr(cfg, "weight_decay", 0.0) or 0.0)
+    if momentum or weight_decay:
+        return torch.optim.SGD(
+            model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay
+        )
+    return torch.optim.SGD(model.parameters(), lr=lr)
+
+
+def init_data_loader(cfg, dataset_i, shuffle=True):
+    """Initialize a DataLoader for local client training."""
+    dataset_len = len(dataset_i)
+    if cfg.bs:
+        data_loader = DataLoader(dataset_i, batch_size=cfg.bs, shuffle=shuffle)
+    else:
+        data_loader = DataLoader(dataset_i, batch_size=dataset_len, shuffle=shuffle)
+    return data_loader
+
+
+def resolve_round_lr(cfg, t):
+    """Compute the learning rate for a specific communication round.
+
+    ``lr_schedule`` selects the policy and defaults to ``exp`` (the historical
+    per-round geometric decay driven by ``lr_decay``). ``cosine`` anneals from
+    ``lr`` at round 0 down to ``lr_min`` at round ``T``.
+    """
+    schedule = str(getattr(cfg, "lr_schedule", "exp") or "exp").lower()
+    if schedule == "cosine":
+        total = float(cfg.T) if float(cfg.T) > 0 else 1.0
+        step = min(max(float(t), 0.0), total)
+        lr_min = float(getattr(cfg, "lr_min", 0.0) or 0.0)
+        factor = 0.5 * (1.0 + np.cos(np.pi * step / total))
+        return lr_min + (float(cfg.lr) - lr_min) * factor
+    if cfg.lr_decay:
+        decay_base = float(cfg.lr_decay)
+        decay_step = max(int(t) - 1, 0)
+        return cfg.lr * np.power(decay_base, decay_step)
+    return cfg.lr
+
+
+# ============================================================================
+# 6. 每轮专家 token 派发日志（原 fed/expert_dispatch_log.py）
+# ============================================================================
+
+GLOBAL_COLUMNS = [
+    "round",
+    "block",
+    "expert",
+    "tokens",
+    "block_tokens",
+    "share",
+    "active_clients",
+    "clients_using",
+    "top1_client",
+    "top1_share",
+    "per_client_mean",
+    "per_client_std",
+    "per_client_min",
+    "per_client_max",
+]
+
+CLIENT_COLUMNS = [
+    "round",
+    "client",
+    "sample_count",
+    "block",
+    "expert",
+    "tokens",
+    "client_block_tokens",
+    "freq_in_client",
+    "tokens_per_sample",
+]
+
+
+def dispatch_logging_enabled(cfg) -> bool:
+    """Return True when the per-round dispatch tables should be written."""
+    return bool(getattr(cfg, "log_expert_dispatch", True))
+
+
+class DispatchLogger:
+    """Log one per-round line of pooled per-expert token dispatch counts."""
+
+    def __init__(self, cfg, log, dataset):
+        self.cfg = cfg
+        self.log = log
+        self.enabled = dispatch_logging_enabled(cfg)
+        self.rounds_written = 0
+
+    def record(self, round_t: int, res_clients) -> Optional[List[int]]:
+        """Write this round's dispatch log line; return pooled counts of the first block."""
+        if not self.enabled:
+            return None
+        counts = res_clients.get("expert_token_counts") or {}
+        if not counts:
+            return None
+
+        # client_id -> {block: np.ndarray(num_experts)}
+        per_client: Dict[int, Dict[int, np.ndarray]] = {}
+        for client_id, layer_counts in counts.items():
+            if not layer_counts:
+                continue
+            per_client[int(client_id)] = {
+                int(block): np.asarray(values, dtype=np.int64) for block, values in layer_counts.items()
+            }
+        if not per_client:
+            return None
+
+        blocks = sorted({block for layers in per_client.values() for block in layers})
+        if not blocks:
+            return None
+        num_experts = max(len(layers[b]) for layers in per_client.values() for b in layers)
+        active_clients = [int(c) for c in res_clients.get("selected_clients", [])] or sorted(per_client)
+
+        log_parts = []
+        block1_counts = None
+        for block in blocks:
+            matrix = np.zeros((len(active_clients), num_experts), dtype=np.int64)
+            for row_index, client_id in enumerate(active_clients):
+                vector = per_client.get(client_id, {}).get(block)
+                if vector is not None:
+                    width = min(len(vector), num_experts)
+                    matrix[row_index, :width] = vector[:width]
+            pooled = matrix.sum(axis=0)
+            if block1_counts is None and block == blocks[0]:
+                block1_counts = [int(v) for v in pooled]
+            log_parts.append(
+                f"b{block}[" + " ".join(f"{int(v):>7d}" for v in pooled) + "]"
+            )
+
+        self.rounds_written += 1
+        self.log.info(
+            f"[dispatch] round {int(round_t):>4d} | "
+            + " | ".join(log_parts)
+            + f" | active {len(active_clients)}"
+        )
+        return block1_counts
+
+
+# ============================================================================
+# 7. 联邦训练流程（原 fed/federate.py）
+# ============================================================================
+
+OFFICIAL_PROTOCOL = "cifar10_official"
+
+
+def is_official_protocol(cfg):
+    """Return True when the run evaluates on the official CIFAR-10 test split."""
+    return str(getattr(cfg, "data_protocol", "") or "").lower() == OFFICIAL_PROTOCOL
+
+
+def record_dispatch(clients, res_clients, round_t):
+    """Write this round's per-expert dispatch statistics, if logging is on."""
+    logger = getattr(clients, "dispatch_logger", None)
+    if logger is None:
+        return None
+    return logger.record(round_t, res_clients)
+
+
+def _aggregate_train_metrics(client_metrics) -> dict:
+    """Average per-client local training metrics, weighted by processed samples."""
+    metrics = client_metrics or {}
+    valid = [m for m in metrics.values() if int(m.get("num_samples", 0)) > 0]
+    total_weight = sum(int(m["num_samples"]) for m in valid)
+    if total_weight <= 0:
+        return {
+            "avg_train_loss": None,
+            "avg_train_task_loss": None,
+            "avg_train_aux_loss": 0.0,
+            "avg_train_acc": None,
+        }
+    avg_loss = sum(float(m["train_loss"]) * int(m["num_samples"]) for m in valid) / total_weight
+    avg_acc = sum(float(m["train_acc"]) * int(m["num_samples"]) for m in valid) / total_weight
+    return {
+        "avg_train_loss": float(avg_loss),
+        "avg_train_task_loss": float(avg_loss),
+        "avg_train_aux_loss": 0.0,
+        "avg_train_acc": float(avg_acc),
+    }
+
+
+def _client_train_diagnostics(client_metrics) -> dict:
+    """Per-client local training metrics in JSON-friendly form."""
+    metrics = client_metrics or {}
+    return {
+        str(int(cid)): {
+            "train_loss": float(item["train_loss"]),
+            "train_acc": float(item["train_acc"]),
+            "num_samples": int(item["num_samples"]),
+        }
+        for cid, item in metrics.items()
+    }
+
+
+def _round_dispatch_stats(res_clients) -> dict:
+    """Compact per-round dispatch summary (pooled + per-client token counts)."""
+    counts = res_clients.get("expert_token_counts") or {}
+    if not counts:
+        return {}
+    per_client = {}
+    for client_id, layer_counts in counts.items():
+        if not layer_counts:
+            continue
+        per_client[int(client_id)] = {
+            int(block): [int(v) for v in values] for block, values in layer_counts.items()
+        }
+    if not per_client:
+        return {}
+    blocks = sorted({block for layers in per_client.values() for block in layers})
+    if not blocks:
+        return {}
+    num_experts = max(len(layers[b]) for layers in per_client.values() for b in layers)
+    active_clients = [int(c) for c in res_clients.get("selected_clients", [])] or sorted(per_client)
+    blocks_summary = {}
+    for block in blocks:
+        matrix = np.zeros((len(active_clients), num_experts), dtype=np.int64)
+        for row_index, client_id in enumerate(active_clients):
+            vector = per_client.get(client_id, {}).get(block)
+            if vector is not None:
+                width = min(len(vector), num_experts)
+                matrix[row_index, :width] = vector[:width]
+        pooled = [int(v) for v in matrix.sum(axis=0)]
+        blocks_summary[str(block)] = {
+            "tokens_per_expert": pooled,
+            "total_tokens": int(sum(pooled)),
+            "clients_using": [int(v) for v in (matrix > 0).sum(axis=0)],
+        }
+    clients_summary = {
+        str(client_id): {
+            str(block): list(per_client.get(client_id, {}).get(block, []))
+            for block in blocks
+        }
+        for client_id in active_clients
+    }
+    return {"blocks": blocks_summary, "clients": clients_summary}
+
+
+def FL_train(cfg, server, clients, dataset):
+    """Run the complete federated learning training loop."""
+    log = prepare(cfg, clients, server, dataset)
+    train_start_time = time.time()
+    log.info(f"\n-----Start training ({cfg.device})-----")
+    round_results = []
+    best_acc = 0.0
+    best_round = 0
+    last_round = 0
+    for t in range(0, cfg.T + 1):
+
+        # Select the clients participating in this round.
+        selected_clients = np.asarray(server.select_clients(frac=cfg.frac), dtype=np.int64)
+        if getattr(cfg, "log_clients", False):
+            log.info(f"Clients[{t}]: " + ",".join(str(int(c)) for c in selected_clients))
+
+        # Let selected clients train locally and collect their updates.
+        res_clients = clients.local_update(server.model, selected_clients, t)
+
+        # Record per-expert token dispatch before the uploads are consumed.
+        record_dispatch(clients, res_clients, t)
+        moe_stats = _round_dispatch_stats(res_clients) if dispatch_logging_enabled(cfg) else {}
+
+        # Aggregate client updates into the global model.
+        server.aggregate(res_clients)
+
+        # Score the global model on the official 10,000-image test split.
+        run_time = (time.time() - train_start_time) / 60
+        eval_result = evaluate_server_test(
+            cfg, server, dataset, log, phase="post_aggregate", round_t=t, run_time=run_time
+        )
+        test_loss = eval_result["loss"]
+        test_accuracy = eval_result["acc"]
+        last_round = int(t)
+        if np.isfinite(test_loss) and np.isfinite(test_accuracy):
+            test_acc_percent = float(test_accuracy * 100.0)
+            if test_acc_percent > best_acc:
+                best_acc = test_acc_percent
+                best_round = int(t)
+            round_results.append(
+                {
+                    "round_id": int(t),
+                    "selected_clients": [int(c) for c in res_clients.get("selected_clients", [])],
+                    "train_metrics": _aggregate_train_metrics(
+                        res_clients.get("client_train_metrics")
+                    ),
+                    "test_metrics": {
+                        "test_loss": float(test_loss),
+                        "test_acc": test_acc_percent,
+                    },
+                    "best_acc": float(best_acc),
+                    "aggregation_info": {"method": str(getattr(cfg, "alg", ""))},
+                    "client_diagnostics": _client_train_diagnostics(
+                        res_clients.get("client_train_metrics")
+                    ),
+                    "avg_train_aux_loss_by_layer": {},
+                    "moe_stats": moe_stats,
+                }
+            )
+        if not np.isfinite(test_loss):
+            log.info(f"Early stop due to the loss explosion at round {t}.")
+            break
+    save_run_outputs(
+        cfg,
+        server,
+        round_results=round_results,
+        best_acc=best_acc,
+        best_round=best_round,
+        last_round=last_round,
+    )
+    log.info(f"-----End training-----")
+    log.info(f"Outputs saved to: {cfg.dir_res}")
+
+
+def prepare(cfg, clients, server, dataset):
+    """Prepare for training: log, partition summary, server test loader, dispatch logger."""
+    log = get_logger(cfg.dir_res)
+    if getattr(cfg, "log_clients", False):
+        n_params = sum(p.numel() for p in server.model.parameters())
+        log.info(f"Model: {cfg.model} | parameters: {n_params:,}")
+        train_split = dataset["split_dict"]["train"]
+        n_train = int(sum(len(v) for v in train_split.values()))
+        log.info(
+            f"Protocol: {cfg.data_protocol} | partition={cfg.partition} "
+            f"alpha={cfg.dir_alpha} balance={cfg.balance} | clients={cfg.m} | "
+            f"train={n_train} server_test={len(dataset['server_test'])} | seed={cfg.seed}"
+        )
+    partition_diag = save_partition_artifacts(cfg, dataset, log)
+    init_digest = log_init_model_digest(cfg, server, log)
+    prepare_server_test_loader(cfg, server, dataset)
+    init_eval = evaluate_server_test(cfg, server, dataset, log, phase="init", round_t=0, run_time=0.0)
+    clients.log = log
+    clients.dispatch_logger = DispatchLogger(cfg, log, dataset)
+    if clients.dispatch_logger.enabled:
+        log.info("[dispatch] per-expert token counts will be recorded in summary.json")
+    diagnostics = {
+        "protocol": str(cfg.data_protocol),
+        "partition_sha256": partition_diag["sha256"],
+        "train_samples_total": int(partition_diag["total"]),
+        "server_test_samples": int(len(dataset["server_test"])),
+        "init_model_digest": init_digest,
+        "initial_test_metrics": {
+            "test_loss": float(init_eval["loss"]),
+            "test_acc": float(init_eval["acc"] * 100.0),
+        },
+    }
+    if server.algorithm is not None and hasattr(server.algorithm, "summary_lines"):
+        try:
+            diagnostics["parameter_split"] = list(server.algorithm.summary_lines())
+        except Exception:
+            pass
+    server.run_diagnostics = diagnostics
+    return log
+
+
+def save_partition_artifacts(cfg, dataset, log):
+    """Write fl_moe-style partition_summary.json and log the partition digest."""
+    digest, total = partition_digest(dataset, cfg.m)
+
+    train_split = dataset["split_dict"]["train"]
+    counts = np.array([len(train_split.get(i, [])) for i in range(cfg.m)], dtype=np.int64)
+    num_classes = int(getattr(cfg, "num_classes", 10))
+    labels = np.asarray(dataset["train"].labels)
+    client_class_counts = {}
+    for client_id in range(cfg.m):
+        idx = np.asarray(train_split.get(client_id, []), dtype=np.int64)
+        if idx.size:
+            class_counts = np.bincount(labels[idx].astype(np.int64), minlength=num_classes)
+        else:
+            class_counts = np.zeros(num_classes, dtype=np.int64)
+        client_class_counts[str(client_id)] = {
+            str(class_id): int(class_counts[class_id]) for class_id in range(num_classes)
+        }
+
+    is_dirichlet = str(getattr(cfg, "partition", "")).lower() in {"dir", "dirichlet"}
+    partition_summary = {
+        "partition_method": "dirichlet" if is_dirichlet else "iid",
+        "sample_balance": "balanced" if bool(getattr(cfg, "balance", False)) else "unbalanced",
+        "dirichlet_alpha": float(getattr(cfg, "dir_alpha", 0.1)) if is_dirichlet else None,
+        "num_classes": num_classes,
+        "num_clients": int(cfg.m),
+        "client_sample_counts": {str(i): int(counts[i]) for i in range(cfg.m)},
+        "client_sample_count_min": int(counts.min()),
+        "client_sample_count_max": int(counts.max()),
+        "client_sample_count_spread": int(counts.max() - counts.min()),
+        "client_class_counts": client_class_counts,
+    }
+    with open(os.path.join(cfg.dir_res, "partition_summary.json"), "w", encoding="utf-8") as fh:
+        json.dump(partition_summary, fh, ensure_ascii=False, indent=2)
+
+    summary_lines = [
+        f"protocol={cfg.data_protocol}",
+        f"num_clients={cfg.m}",
+        f"train_samples_total={total}",
+        f"expected_train_total=50000",
+        f"server_test_samples={len(dataset['server_test'])}",
+        f"partition={cfg.partition}",
+        f"dir_alpha={cfg.dir_alpha}",
+        f"balance={cfg.balance}",
+        f"seed={cfg.seed}",
+        f"per_client_min={int(counts.min())}",
+        f"per_client_median={float(np.median(counts)):.1f}",
+        f"per_client_max={int(counts.max())}",
+        f"per_client_mean={float(counts.mean()):.2f}",
+        f"sha256={digest}",
+    ]
+    for line in summary_lines:
+        log.info(f"  [partition] {line}")
+    return {"sha256": digest, "total": total}
+
+
+def log_init_model_digest(cfg, server, log):
+    """Compute a digest of the round-0 global weights and record it in the log."""
+    digest = hashlib.sha256()
+    for name, tensor in sorted(server.state.items()):
+        digest.update(name.encode("utf-8"))
+        digest.update(tensor.detach().cpu().contiguous().numpy().tobytes())
+    hex_digest = digest.hexdigest()
+    log.info(f"  [init] model sha256={hex_digest}")
+    return hex_digest
+
+
+def prepare_server_test_loader(cfg, server, dataset):
+    """Build the server test loader once and cache it on the server object."""
+    batch_size = int(getattr(cfg, "server_eval_bs", 256))
+    generator = torch.Generator()
+    generator.manual_seed(int(getattr(cfg, "seed", 0)) + 1)
+    loader = DataLoader(
+        dataset["server_test"],
+        batch_size=batch_size,
+        shuffle=False,
+        drop_last=False,
+        num_workers=0,
+        generator=generator,
+    )
+    server.eval_loader = loader
+    return loader
+
+
+def evaluate_server_test(cfg, server, dataset, log, phase, round_t, run_time=None):
+    """Evaluate the global model on the official CIFAR-10 test split."""
+    loader = getattr(server, "eval_loader", None)
+    if loader is None:
+        loader = prepare_server_test_loader(cfg, server, dataset)
+
+    device = next(server.model.parameters()).device
+    was_training = server.model.training
+    server.model.eval()
+
+    correct = 0
+    total = 0
+    loss_sum = 0.0
+    with torch.inference_mode():
+        for batch in loader:
+            data, label = move_batch_to_device(batch, device)
+            preds = server.model(data)
+            batch_loss = server.model.loss(preds, label)
+            n = int(label.shape[0])
+            loss_sum += float(batch_loss.item()) * n
+            correct += int((preds.argmax(dim=1) == label.view_as(preds.argmax(dim=1))).sum())
+            total += n
+
+    server.model.train(was_training)
+
+    test_accuracy = correct / total if total else float("nan")
+    test_loss = loss_sum / total if total else float("nan")
+
+    if phase == "init":
+        log.info(
+            f"Server test (init)     | Loss: {test_loss:>7.3f} | "
+            f"Accu: {test_accuracy:>7.3f} | n={total}"
+        )
+    else:
+        time_text = f" | Total time: {run_time:>6.1f} min" if run_time is not None else ""
+        log.info(
+            f"Round: {round_t:>4d} | Loss: {test_loss:>7.3f} | "
+            f"Accu: {test_accuracy:>7.3f} | n={total}{time_text}"
+        )
+    return {
+        "loss": test_loss,
+        "acc": test_accuracy,
+        "correct": correct,
+        "total": total,
+    }
+
+
+def save_run_outputs(
+    cfg,
+    server,
+    round_results,
+    best_acc: float,
+    best_round: int,
+    last_round: int,
+) -> None:
+    """Write summary.json and results.csv in the run directory."""
+    summary = {
+        "best_acc": float(best_acc),
+        "best_round": int(best_round),
+        "round_results": round_results,
+        "train_state": {"round_id": int(last_round), "extra": {}},
+        "diagnostics": dict(getattr(server, "run_diagnostics", {})),
+    }
+    summary_path = os.path.join(cfg.dir_res, "summary.json")
+    with open(summary_path, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, ensure_ascii=False, indent=2, allow_nan=False)
+
+    csv_path = os.path.join(cfg.dir_res, "results.csv")
+    columns = [
+        "round_id",
+        "selected_clients",
+        "avg_train_loss",
+        "avg_train_task_loss",
+        "avg_train_aux_loss",
+        "avg_train_aux_loss_by_layer_json",
+        "moe_stats_json",
+        "avg_train_acc",
+        "test_loss",
+        "test_acc",
+        "best_acc",
+    ]
+    with open(csv_path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(columns)
+        for item in round_results:
+            train_metrics = item["train_metrics"]
+            test_metrics = item["test_metrics"]
+            writer.writerow(
+                [
+                    int(item["round_id"]),
+                    json.dumps(item["selected_clients"]),
+                    train_metrics["avg_train_loss"],
+                    train_metrics["avg_train_task_loss"],
+                    train_metrics["avg_train_aux_loss"],
+                    json.dumps(item["avg_train_aux_loss_by_layer"]),
+                    json.dumps(item["moe_stats"]),
+                    train_metrics["avg_train_acc"],
+                    test_metrics["test_loss"],
+                    test_metrics["test_acc"],
+                    item["best_acc"],
+                ]
+            )
+
+
+def move_batch_to_device(batch, device):
+    """Move a DataLoader batch to the specified device."""
+    inputs, labels = batch
+    data = inputs.to(device)
+    labels = labels.to(device)
+    return data, labels
+
+
+# ============================================================================
+# 8. 聚合器接口与公共聚合原语
+# ============================================================================
+
+
+class Aggregator:
+    """服务端聚合策略接口。
+
+    新增算法只需继承该类（或 ``CRAFTBase``），实现 ``aggregate(server, res_clients)``，
+    并在文件末尾通过 ``base.main(ALGORITHM_NAME, build_aggregator)`` 启动。
+    """
+
+    # 设为 True 时客户端即使关闭 dispatch 日志也会统计 token 派发数。
+    requires_activation_counts = False
+
+    def __init__(self, cfg, model):
+        self.cfg = cfg
+
+    def method_name(self) -> str:
+        return str(getattr(self.cfg, "alg", type(self).__name__.lower()))
+
+    def aggregate(self, server, res_clients: dict) -> None:
+        raise NotImplementedError
+
+
+@torch.no_grad()
+def sample_weighted_fedavg_state(
+    current_state: Dict[str, torch.Tensor],
+    client_state_by_id: Dict[int, Dict[str, torch.Tensor]],
+    selected_client_ids: Sequence[int],
+    client_weights: Sequence[float],
+    step: float,
+    skip_names: Optional[set] = None,
+    only_names: Optional[set] = None,
+) -> Dict[str, torch.Tensor]:
+    """按样本量加权做 FedAvg 参数更新（供各算法复用）。
+
+    与原实现一致：按 ``selected_client_ids`` 顺序累加
+    ``(client - current) * (w_i / sum w)``，其中 ``w_i`` 为通用客户端样本权重
+    （``cfg.sample_weights``），再乘服务端步长 ``step``。
+    """
+    selected = list(selected_client_ids)
+    weights = [float(client_weights[client_id]) for client_id in selected]
+    total_weight = sum(weights)
+    if total_weight <= 0:
+        raise ValueError("FedAvg requires at least one training sample.")
+
+    skip_names = skip_names or ()
+    next_state: Dict[str, torch.Tensor] = {}
+    for name, current in current_state.items():
+        if not current.is_floating_point() or name in skip_names:
+            next_state[name] = current
+            continue
+        if only_names is not None and name not in only_names:
+            next_state[name] = current
+            continue
+        update = torch.zeros_like(current)
+        for client_id, weight in zip(selected, weights, strict=True):
+            update.add_(client_state_by_id[client_id][name] - current, alpha=weight / total_weight)
+        next_state[name] = current + step * update
+    return next_state
+
+
+def parse_expert_group_key(group_key: str) -> tuple:
+    """Return ``(block_index, expert_index)`` encoded in an expert group key."""
+    match = EXPERT_GROUP_KEY_PATTERN.match(group_key)
+    if match is None:
+        raise ValueError(f"Not an expert group key: {group_key}")
+    return int(match.group("layer")), int(match.group("expert"))
+
+
+def expert_group_keys(model: torch.nn.Module) -> List[str]:
+    """Return the expected expert group keys of ``model`` in state-dict order."""
+    keys = []
+    for name, tensor in model.state_dict().items():
+        if EXPERT_PARAM_PATTERN.match(name) and name.endswith((".weight", ".bias")):
+            key = name.rsplit(".", 1)[0]
+            if key not in keys:
+                keys.append(key)
+    return keys
+
+
+@dataclass(frozen=True)
+class _StateTensorSpec:
+    """Metadata for flattening and restoring one state tensor."""
+
+    name: str
+    shape: Tuple[int, ...]
+    numel: int
+
+
+class CRAFTBase(Aggregator):
+    """CRAFT 投影求解器与参数分组等公共机制。
+
+    提供：
+      * 扁平化状态切片的构建（按层分组）；
+      * 每个 group 的 CRAFT 投影求解 ``_solve_layer_group_update``；
+      * 客户端更新堆叠、权重归一化、整模型状态写回；
+      * 通用 group 划分（expert/shared）供各算法重用。
+    """
+
+    def __init__(self, cfg, model: torch.nn.Module):
+        """Initialize CRAFT state reused across communication rounds."""
+        self.cfg = cfg
+        self.reference_state = copy.deepcopy(model.state_dict())
+        self.server_step_size = float(getattr(cfg, "server_lr", 1.0))
+        self.state_specs: List[_StateTensorSpec] = []
+        self.flat_update_size = 0
+        self.previous_aggregate_update: Optional[torch.Tensor] = None
+        self.layer_group_slices = self._build_layer_group_slices(model)
+
+    # ------------------------------------------------------------------ solver
+    def _compute_layerwise_craft_update(
+        self,
+        client_update_matrix: torch.Tensor,
+        selected_client_weights: torch.Tensor,
+        normalize_weights: bool = True,
+    ) -> torch.Tensor:
+        """Compute the flattened CRAFT update by solving each layer group."""
+        layer_updates = []
+        for layer_slice in self.layer_group_slices:
+            previous_layer_update = (
+                self.previous_aggregate_update[layer_slice]
+                if self.previous_aggregate_update is not None
+                else None
+            )
+            layer_update = self._solve_layer_group_update(
+                layer_client_updates=client_update_matrix[:, layer_slice],
+                selected_client_weights=selected_client_weights,
+                previous_layer_update=previous_layer_update,
+                normalize_weights=normalize_weights,
+            )
+            layer_updates.append(layer_update)
+
+        aggregate_update = torch.cat(layer_updates)
+        self.previous_aggregate_update = aggregate_update.detach().clone()
+        return aggregate_update
+
+    def _solve_layer_group_update(
+        self,
+        layer_client_updates: torch.Tensor,
+        selected_client_weights: torch.Tensor,
+        previous_layer_update: Optional[torch.Tensor],
+        normalize_weights: bool = True,
+    ) -> torch.Tensor:
+        """
+        Solve the CRAFT projection problem for one layer group.
+
+        Variable names map to the paper notation as follows:
+            - layer_client_updates: holds g_i^{t,q}.
+            - update_directions: holds row-normalized local updates U(g_i^{t,q}).
+            - reference_direction: holds hat{g}_t^q.
+            - projection_residual: holds rho_t - U_t^q hat{g}_t^q.
+        """
+        if layer_client_updates.ndim != 2:
+            raise ValueError("Layer client updates must be a 2-dimensional tensor.")
+
+        layer_width = layer_client_updates.shape[1]
+        client_update_norms = torch.linalg.vector_norm(layer_client_updates, dim=1)
+        usable_client_mask = client_update_norms > 0
+        if not torch.any(usable_client_mask):
+            return layer_client_updates.new_zeros(layer_width)
+
+        usable_updates = layer_client_updates[usable_client_mask]
+        usable_update_norms = client_update_norms[usable_client_mask]
+        raw_usable_weights = selected_client_weights[usable_client_mask]
+        if normalize_weights:
+            usable_client_weights = self._normalize_client_weights(raw_usable_weights)
+        else:
+            if raw_usable_weights.ndim != 1:
+                raise ValueError("Client weights must be a 1-dimensional tensor.")
+            if raw_usable_weights.numel() == 0:
+                raise ValueError("Client weights cannot be empty.")
+            if torch.any(raw_usable_weights < 0):
+                raise ValueError("Client weights must be non-negative.")
+            usable_client_weights = raw_usable_weights
+
+        update_directions = torch.nan_to_num(
+            usable_updates / usable_update_norms.unsqueeze(1),
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+        reference_direction = self._normalized_reference_direction(
+            previous_layer_update=previous_layer_update,
+            layer_width=layer_width,
+            like=layer_client_updates,
+        )
+
+        if usable_updates.shape[0] == 1:
+            # A single usable direction is returned unchanged.
+            return usable_updates[0]
+
+        projection_residual = usable_client_weights - update_directions @ reference_direction
+        pinv = torch.linalg.pinv(update_directions)
+        layer_update = reference_direction + pinv @ projection_residual
+
+        if torch.linalg.vector_norm(layer_update) <= 0:
+            return layer_client_updates.new_zeros(layer_width)
+        return layer_update
+
+    def _normalized_reference_direction(
+        self,
+        previous_layer_update: Optional[torch.Tensor],
+        layer_width: int,
+        like: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return the previous layer update as a unit vector, or zero in round 0."""
+        if previous_layer_update is None:
+            return like.new_zeros(layer_width)
+
+        previous_layer_update = previous_layer_update.to(device=like.device, dtype=like.dtype)
+        if previous_layer_update.numel() != layer_width:
+            raise ValueError(
+                "Previous layer update has incompatible width: "
+                f"{previous_layer_update.numel()} != {layer_width}"
+            )
+
+        previous_update_norm = torch.linalg.vector_norm(previous_layer_update)
+        if previous_update_norm > 0:
+            return previous_layer_update / previous_update_norm
+        return like.new_zeros(layer_width)
+
+    def _apply_server_update(
+        self,
+        current_state: Dict[str, torch.Tensor],
+        aggregate_update: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        """Restore and apply the flattened server update to the model state."""
+        if aggregate_update.numel() != self.flat_update_size:
+            raise ValueError(
+                "Aggregate update has incompatible size: "
+                f"{aggregate_update.numel()} != {self.flat_update_size}"
+            )
+
+        next_state: Dict[str, torch.Tensor] = {
+            name: tensor.detach().clone() for name, tensor in current_state.items()
+        }
+        cursor = 0
+        for spec in self.state_specs:
+            update_block = aggregate_update[cursor : cursor + spec.numel].view(spec.shape)
+            cursor += spec.numel
+
+            target_tensor = current_state[spec.name]
+            scaled_update = (self.server_step_size * update_block).to(target_tensor.device)
+            next_state[spec.name] = target_tensor - scaled_update
+        return next_state
+
+    # ------------------------------------------------------------- client data
+    @staticmethod
+    def _resolve_selected_client_ids(num_clients: int, res_clients: dict) -> List[int]:
+        """Return selected client IDs; use all clients only when the key is absent."""
+        raw_client_ids = res_clients.get("selected_clients")
+        if raw_client_ids is None:
+            raw_client_ids = range(num_clients)
+
+        selected_client_ids = [int(client_id) for client_id in raw_client_ids]
+        if not selected_client_ids:
+            raise ValueError("CRAFT aggregation requires at least one selected client.")
+        return selected_client_ids
+
+    def _stack_client_updates(
+        self,
+        client_state_by_id: Dict[int, Dict[str, torch.Tensor]],
+        current_state: Dict[str, torch.Tensor],
+        selected_client_ids: Iterable[int],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """
+        Build one flattened update row per selected client.
+
+        For client i, the row is:
+            vec(theta_t - theta_i^{t,K_i})
+        """
+        selected_client_ids = list(selected_client_ids)
+        missing_client_ids = [
+            client_id for client_id in selected_client_ids if client_id not in client_state_by_id
+        ]
+        if missing_client_ids:
+            raise KeyError(f"Missing local model states for clients: {missing_client_ids}")
+
+        return torch.stack(
+            [
+                self._client_update_vector(client_state_by_id[client_id], current_state, device)
+                for client_id in selected_client_ids
+            ],
+            dim=0,
+        )
+
+    def _client_update_vector(
+        self,
+        client_state: Dict[str, torch.Tensor],
+        current_state: Dict[str, torch.Tensor],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Flatten a client's delta from the current global state."""
+        chunks = []
+        for spec in self.state_specs:
+            global_tensor = current_state[spec.name].to(device)
+            client_tensor = client_state[spec.name].to(device)
+            chunks.append((global_tensor - client_tensor).reshape(-1))
+        return torch.cat(chunks)
+
+    def _make_selected_client_weights(
+        self,
+        all_client_weights: Sequence[float],
+        selected_client_ids: Sequence[int],
+        like: torch.Tensor,
+        normalize: bool = True,
+    ) -> torch.Tensor:
+        """Build weights for selected clients, normalized unless ``normalize=False``."""
+        raw_weights = like.new_tensor(
+            [float(all_client_weights[client_id]) for client_id in selected_client_ids]
+        )
+        if normalize:
+            return self._normalize_client_weights(raw_weights)
+        if torch.any(raw_weights < 0):
+            raise ValueError("Client weights must be non-negative.")
+        return raw_weights
+
+    def _make_uniform_client_weights(
+        self,
+        selected_client_ids: Sequence[int],
+        like: torch.Tensor,
+        normalize: bool = True,
+    ) -> torch.Tensor:
+        """Build uniform weights (1/K) over selected clients unless ``normalize=False``."""
+        count = len(list(selected_client_ids))
+        if count == 0:
+            raise ValueError("selected_client_ids cannot be empty.")
+        weights = like.new_ones(count)
+        if normalize:
+            return self._normalize_client_weights(weights)
+        return weights
+
+    def _make_global_uniform_client_weights(
+        self,
+        selected_client_ids: Sequence[int],
+        total_clients: int,
+        like: torch.Tensor,
+    ) -> torch.Tensor:
+        """Build unnormalized uniform targets: rho_i = 1 / total_clients for each selected client."""
+        count = len(list(selected_client_ids))
+        if count == 0:
+            raise ValueError("selected_client_ids cannot be empty.")
+        total = int(total_clients)
+        if total <= 0:
+            raise ValueError("total_clients must be positive.")
+        return like.new_full((count,), 1.0 / float(total))
+
+    @staticmethod
+    def _normalize_client_weights(weights: torch.Tensor) -> torch.Tensor:
+        """Normalize non-negative weights, using uniform weights if all are zero."""
+        if weights.ndim != 1:
+            raise ValueError("Client weights must be a 1-dimensional tensor.")
+        if weights.numel() == 0:
+            raise ValueError("Client weights cannot be empty.")
+        if torch.any(weights < 0):
+            raise ValueError("Client weights must be non-negative.")
+
+        total_weight = weights.sum()
+        if total_weight.item() <= 0:
+            return torch.full_like(weights, 1.0 / weights.numel())
+        return weights / total_weight
+
+    # ----------------------------------------------------------- layer groups
+    def _build_layer_group_slices(self, model: torch.nn.Module) -> List[slice]:
+        """Build contiguous flattened slices for CRAFT layer groups."""
+        self._refresh_state_specs()
+        normalization_owner_by_module = self._map_norm_to_previous_conv(model)
+        layer_group_slices = self._build_contiguous_layer_slices(normalization_owner_by_module)
+        if not layer_group_slices:
+            raise ValueError("CRAFT could not build any layer group slices.")
+        return layer_group_slices
+
+    def _refresh_state_specs(self) -> None:
+        """Refresh state-tensor metadata in flattening order."""
+        self.state_specs = []
+        self.flat_update_size = 0
+        for name, tensor in self.reference_state.items():
+            spec = _StateTensorSpec(
+                name=name,
+                shape=tuple(tensor.shape),
+                numel=tensor.numel(),
+            )
+            self.state_specs.append(spec)
+            self.flat_update_size += spec.numel
+
+        if not self.state_specs:
+            raise ValueError("CRAFT requires at least one state tensor.")
+
+    def _build_contiguous_layer_slices(
+        self,
+        normalization_owner_by_module: Dict[str, str],
+    ) -> List[slice]:
+        """Group adjacent flattened tensors by their CRAFT layer-group key."""
+        layer_group_slices: List[slice] = []
+        offset = 0
+        current_group_start = 0
+        current_group_key: Optional[str] = None
+
+        for spec in self.state_specs:
+            next_group_key = self._layer_group_key(spec.name, normalization_owner_by_module)
+            if current_group_key is None:
+                current_group_key = next_group_key
+                current_group_start = offset
+            elif next_group_key != current_group_key:
+                layer_group_slices.append(slice(current_group_start, offset))
+                current_group_key = next_group_key
+                current_group_start = offset
+            offset += spec.numel
+
+        if current_group_key is not None:
+            layer_group_slices.append(slice(current_group_start, offset))
+        return layer_group_slices
+
+    def _layer_group_key(
+        self,
+        state_name: str,
+        normalization_owner_by_module: Dict[str, str],
+    ) -> str:
+        """Return the layer-group key for a flattened state tensor."""
+        if state_name.endswith((".weight", ".bias")):
+            module_key = state_name.rsplit(".", 1)[0]
+            return normalization_owner_by_module.get(module_key, module_key)
+        return state_name
+
+    def _map_norm_to_previous_conv(self, model: torch.nn.Module) -> Dict[str, str]:
+        """Map normalization modules to the preceding convolution in the same block."""
+        norm_types = (torch.nn.GroupNorm, torch.nn.LayerNorm)
+        normalization_owner_by_module: Dict[str, str] = {}
+
+        def walk(module: torch.nn.Module, prefix: str = "") -> None:
+            previous_conv_name: Optional[str] = None
+            for child_name, child in module.named_children():
+                full_name = f"{prefix}.{child_name}" if prefix else child_name
+                if isinstance(child, torch.nn.modules.conv._ConvNd):
+                    previous_conv_name = full_name
+                elif isinstance(child, norm_types) and previous_conv_name is not None:
+                    normalization_owner_by_module[full_name] = previous_conv_name
+                walk(child, full_name)
+
+        walk(model)
+        return normalization_owner_by_module
+
+    def _build_groups(self) -> None:
+        """Attach names/specs to every CRAFT group and classify expert groups."""
+        offsets = []
+        cursor = 0
+        for spec in self.state_specs:
+            offsets.append((spec.name, tuple(spec.shape), int(spec.numel), cursor))
+            cursor += spec.numel
+        if cursor != self.flat_update_size:
+            raise ValueError("Flattened state size does not match the state specs.")
+
+        self.groups: List[dict] = []
+        for layer_slice in self.layer_group_slices:
+            specs = [
+                (name, shape, numel)
+                for name, shape, numel, start in offsets
+                if start >= layer_slice.start and start + numel <= layer_slice.stop
+            ]
+            if not specs:
+                raise ValueError("CRAFT produced an empty layer group.")
+            names = [spec[0] for spec in specs]
+            key = names[0]
+            if key.endswith((".weight", ".bias")):
+                key = key.rsplit(".", 1)[0]
+            is_expert = all(EXPERT_PARAM_PATTERN.match(name) for name in names)
+            self.groups.append(
+                {
+                    "key": key,
+                    "names": names,
+                    "specs": specs,
+                    "slice": layer_slice,
+                    "numel": int(layer_slice.stop - layer_slice.start),
+                    "is_expert": bool(is_expert),
+                }
+            )
+
+        self.expert_group_ids = [i for i, g in enumerate(self.groups) if g["is_expert"]]
+        self.shared_group_ids = [i for i, g in enumerate(self.groups) if not g["is_expert"]]
+
+        self.expert_names = set()
+        for group_id in self.expert_group_ids:
+            self.expert_names.update(self.groups[group_id]["names"])
+
+        # Layout of the compact expert-only update vector.
+        self.expert_specs: List[tuple] = []
+        self.expert_group_sub_slices: List[tuple] = []
+        cursor = 0
+        for group_id in self.expert_group_ids:
+            self.expert_specs.extend(self.groups[group_id]["specs"])
+            width = self.groups[group_id]["numel"]
+            self.expert_group_sub_slices.append((group_id, slice(cursor, cursor + width)))
+            cursor += width
+        self.expert_flat_size = cursor
+
+        total = sum(g["numel"] for g in self.groups)
+        expert_total = sum(self.groups[i]["numel"] for i in self.expert_group_ids)
+        if total != self.flat_update_size:
+            raise ValueError("CRAFT groups do not cover the full flattened state.")
+        if expert_total != self.expert_flat_size:
+            raise ValueError("Expert group widths are inconsistent.")
+        self.total_numel = total
+        self.expert_numel = expert_total
+        self.shared_numel = total - expert_total
+
+    def _stack_group_updates(
+        self,
+        group: dict,
+        client_state_by_id: Dict[int, Dict[str, torch.Tensor]],
+        current_state: Dict[str, torch.Tensor],
+        selected_client_ids: Sequence[int],
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Build one row per client holding the deltas of a single CRAFT group."""
+        rows = []
+        for client_id in selected_client_ids:
+            client_state = client_state_by_id[client_id]
+            chunks = []
+            for name, _shape, _numel in group["specs"]:
+                global_tensor = current_state[name].to(device)
+                client_tensor = client_state[name].to(device)
+                chunks.append((global_tensor - client_tensor).reshape(-1))
+            rows.append(torch.cat(chunks))
+        return torch.stack(rows, dim=0)
+
+
+# ============================================================================
+# 9. 服务端与入口（原 fed/server.py + main_train.py）
+# ============================================================================
+
+
+class Server:
+    """Server-side operations for federated learning."""
+
+    def __init__(self, cfg, algorithm_builder):
+        """Initialize the server with the global model and aggregation policy."""
+        self.cfg = cfg
+        self.model = init_model(cfg)
+        self.state = self.model.state_dict()
+        self.algorithm = algorithm_builder(cfg, self.model) if algorithm_builder else None
+        if self.algorithm is not None and getattr(
+            self.algorithm, "requires_activation_counts", False
+        ):
+            cfg.algorithm_needs_activation_counts = True
+        self.active_clients = None
+
+    def select_clients(self, frac):
+        """Randomly select clients to participate in the current round."""
+        # frac <= 1 is a participation ratio; frac > 1 is treated as an absolute count.
+        num = int(np.ceil(frac if frac > 1 else frac * self.cfg.m))
+        # Always select at least one client and at most all clients.
+        num = max(1, min(num, self.cfg.m))
+        self.active_clients = np.random.choice(range(self.cfg.m), num, replace=False)
+        return self.active_clients
+
+    def aggregate(self, res_clients: dict):
+        """Delegate model aggregation to the attached algorithm."""
+        if self.algorithm is None:
+            raise RuntimeError("No aggregation algorithm was provided to Server.")
+        self.algorithm.aggregate(self, res_clients)
+
+
+def run_experiment(cfg, aggregator_builder: Callable):
+    """Set up data, server, clients, and run the federated training loop."""
+    set_seed(cfg.seed)
+    select_device(cfg)
+    dataset = init_dataset(cfg)
+    server = Server(cfg, aggregator_builder)
+    clients = Clients(cfg, dataset)
+    FL_train(cfg, server, clients, dataset)
+
+
+def main(algorithm_name: str, aggregator_builder: Callable):
+    """Common executable entry for every algorithm file under algorithms/."""
+    arg = args_parser()
+    cfg = load_cfg(arg, algorithm_name=algorithm_name)
+    run_experiment(cfg, aggregator_builder)
+    return 0
