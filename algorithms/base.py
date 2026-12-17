@@ -81,7 +81,7 @@ DEFAULT_CONFIG = {
     # ---- 服务端聚合 ----
     "server_lr": 0.1,
     "shared_server_lr": 1.0,  # expert_craft 非专家参数的 FedAvg 步长
-    "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform / *_unnorm / sample_activation_count
+    "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform / *_unnorm / sample_activation_count*
     "log_expert_dispatch": True,
 
     # ---- 客户端本地训练 ----
@@ -377,6 +377,7 @@ def args_parser():
             "activation_count_unnorm",
             "uniform_unnorm",
             "sample_activation_count",
+            "sample_activation_count_normalized",
         ],
         help="rho source for CRAFT alignment targets: 'sample_count' (train images, "
         "default), 'activation_count' (tokens dispatched to that layer/expert in "
@@ -384,7 +385,8 @@ def args_parser():
         "'*_unnorm' variants use global-share targets that sum to < 1 over selected "
         "clients and the solver does not renormalize them, 'sample_activation_count' "
         "multiplies the selected-client sample share by the selected-client token "
-        "share per expert group (not renormalized)",
+        "share per expert group (not renormalized), and its '_normalized' variant "
+        "normalizes that product to sum to 1 over clients",
     )
     args.add_argument(
         "--log_expert_dispatch",
@@ -1079,6 +1081,7 @@ EXPERT_RHO_MODES = (
     "activation_count_unnorm",
     "uniform_unnorm",
     "sample_activation_count",
+    "sample_activation_count_normalized",
 )
 # Modes for which the projection solver uses rho as-is (no renormalization
 # after filtering zero-update clients).
@@ -1092,6 +1095,7 @@ TOKEN_COUNT_RHO_MODES = (
     "activation_count",
     "activation_count_unnorm",
     "sample_activation_count",
+    "sample_activation_count_normalized",
 )
 
 # 需要每轮 token 派发计数的历史算法名（算法也可通过类属性 requires_activation_counts 声明）。

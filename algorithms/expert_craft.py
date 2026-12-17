@@ -121,7 +121,10 @@ class ExpertCRAFT(base.CRAFTBase):
                     like=group_client_updates,
                     normalize=False,
                 )
-            elif self.expert_rho_mode == "sample_activation_count":
+            elif self.expert_rho_mode in (
+                "sample_activation_count",
+                "sample_activation_count_normalized",
+            ):
                 sample_share = self._make_selected_client_weights(
                     all_client_weights=server.cfg.sample_weights,
                     selected_client_ids=selected_client_ids,
@@ -135,7 +138,13 @@ class ExpertCRAFT(base.CRAFTBase):
                     like=group_client_updates,
                     normalize=True,
                 )
-                selected_client_weights = sample_share * activation_share
+                product_weights = sample_share * activation_share
+                if self.expert_rho_mode == "sample_activation_count_normalized":
+                    selected_client_weights = self._normalize_client_weights(
+                        product_weights
+                    )
+                else:
+                    selected_client_weights = product_weights
             elif self.expert_rho_mode in base.TOKEN_COUNT_RHO_MODES:
                 layer_token_total = None
                 if rho_layer_token_totals is not None:
