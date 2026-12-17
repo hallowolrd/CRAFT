@@ -81,7 +81,7 @@ DEFAULT_CONFIG = {
     # ---- 服务端聚合 ----
     "server_lr": 0.1,
     "shared_server_lr": 1.0,  # expert_craft 非专家参数的 FedAvg 步长
-    "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform (+ *_unnorm 版本)
+    "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform / *_unnorm / sample_activation_count
     "log_expert_dispatch": True,
 
     # ---- 客户端本地训练 ----
@@ -376,14 +376,15 @@ def args_parser():
             "sample_count_unnorm",
             "activation_count_unnorm",
             "uniform_unnorm",
+            "sample_activation_count",
         ],
         help="rho source for CRAFT alignment targets: 'sample_count' (train images, "
         "default), 'activation_count' (tokens dispatched to that layer/expert in "
-        "the round), 'uniform' (equal target 1/K for every selected client); "
+        "the round), 'uniform' (equal target 1/K for every selected client), "
         "'*_unnorm' variants use global-share targets that sum to < 1 over selected "
-        "clients (sample_weights n_i/total samples, token count / total tokens of "
-        "all experts in that layer, 1 / total clients m) and the solver does not "
-        "renormalize them after filtering",
+        "clients and the solver does not renormalize them, 'sample_activation_count' "
+        "multiplies the selected-client sample share by the selected-client token "
+        "share per expert group (not renormalized)",
     )
     args.add_argument(
         "--log_expert_dispatch",
@@ -1077,13 +1078,21 @@ EXPERT_RHO_MODES = (
     "sample_count_unnorm",
     "activation_count_unnorm",
     "uniform_unnorm",
+    "sample_activation_count",
 )
+# Modes for which the projection solver uses rho as-is (no renormalization
+# after filtering zero-update clients).
 UNNORMALIZED_RHO_MODES = (
     "sample_count_unnorm",
     "activation_count_unnorm",
     "uniform_unnorm",
+    "sample_activation_count",
 )
-TOKEN_COUNT_RHO_MODES = ("activation_count", "activation_count_unnorm")
+TOKEN_COUNT_RHO_MODES = (
+    "activation_count",
+    "activation_count_unnorm",
+    "sample_activation_count",
+)
 
 # 需要每轮 token 派发计数的历史算法名（算法也可通过类属性 requires_activation_counts 声明）。
 ACTIVATION_COUNT_ALGS = ("expert_act_fedavg",)
