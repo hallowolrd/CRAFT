@@ -99,7 +99,6 @@ SUPPORTED_ALGS = {
     CRAFT_ALG,
     "fedavg",
     "expert_craft",
-    "expert_act_fedavg",
 }
 # 旧版 cfg 校验：data_protocol 目前只支持官方划分。
 SUPPORTED_PROTOCOLS = {"cifar10_official"}
@@ -183,7 +182,7 @@ def load_cfg(arg, algorithm_name=None):
         if cfg_alg_base not in SUPPORTED_ALGS:
             raise ValueError(
                 f"Unsupported algorithm: {cfg.alg}. Supported algorithms: craft, fedavg, "
-                "expert_craft, expert_act_fedavg."
+                "expert_craft."
             )
         cfg.alg = cfg_alg_base
 
@@ -1114,10 +1113,6 @@ TOKEN_COUNT_RHO_MODES = (
     "sample_activation_count_normalized",
 )
 
-# 需要每轮 token 派发计数的历史算法名（算法也可通过类属性 requires_activation_counts 声明）。
-ACTIVATION_COUNT_ALGS = ("expert_act_fedavg",)
-
-
 def resolve_expert_rho_mode(cfg):
     """Return the validated expert CRAFT rho source for ``cfg``."""
     mode = str(getattr(cfg, "expert_rho_mode", "sample_count") or "sample_count").lower()
@@ -1133,19 +1128,14 @@ def needs_activation_counts(cfg):
 
     ``log_expert_dispatch`` (on by default) records the counts for every
     algorithm, so a plain ``fedavg`` run also gets its routing statistics.
-    ``expert_craft`` asks for them through ``expert_rho_mode=activation_count``;
-    ``expert_act_fedavg`` always builds its expert weights from dispatch
-    statistics, so the algorithm name alone is enough to switch counting on
-    even when the logging is disabled.  A new algorithm can set
-    ``requires_activation_counts = True`` on its aggregator class.
+    Token-based rho modes also require counts. Other algorithms may set
+    ``requires_activation_counts = True`` on their aggregator class.
     """
     if bool(getattr(cfg, "log_expert_dispatch", True)):
         return True
     if bool(getattr(cfg, "algorithm_needs_activation_counts", False)):
         return True
-    if resolve_expert_rho_mode(cfg) in TOKEN_COUNT_RHO_MODES:
-        return True
-    return str(getattr(cfg, "alg", "")).lower() in ACTIVATION_COUNT_ALGS
+    return resolve_expert_rho_mode(cfg) in TOKEN_COUNT_RHO_MODES
 
 
 def enable_dispatch_counting(model, enabled):
@@ -1823,7 +1813,7 @@ class Aggregator:
 
 
 def shared_step(cfg, legacy_single_step=False):
-    """Only the two original averaging baselines historically tied both steps."""
+    """Legacy FedAvg used server_lr for all tensors."""
     if legacy_single_step and getattr(cfg, "shared_step_policy", "legacy") == "legacy":
         return float(cfg.server_lr)
     return float(getattr(cfg, "shared_server_lr", 1.0))

@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import torch
 
 import base
-from expert_act_fedavg import ExpertActFedAvg
 from expert_craft import ExpertCRAFT
 from fedavg import FedAvg
 
@@ -30,9 +29,8 @@ def test_expert_framework():
     initial = base.build_switch_vit(old)
     state = initial.state_dict()
     ids = [2, 0, 1]
-    counts = {i: {b: [0, i+1, 1, 1] for b in (1, 3, 5)} for i in ids}
     models = {i: {k: v + torch.randn_like(v) * 0.01 for k, v in state.items()} for i in ids}
-    uploads = dict(models=models, selected_clients=ids, expert_token_counts=counts)
+    uploads = dict(models=models, selected_clients=ids)
     expected = {lr: base.sample_weighted_fedavg_state(
         state, models, ids, old.sample_weights, lr) for lr in (0.1, 1.0)}
 
@@ -42,7 +40,7 @@ def test_expert_framework():
         model = copy.deepcopy(initial)
         return cls(cfg, model), SimpleNamespace(model=model, state=model.state_dict(), cfg=cfg)
 
-    for cls in (FedAvg, ExpertActFedAvg, ExpertCRAFT):
+    for cls in (FedAvg, ExpertCRAFT):
         for policy in ("legacy", "unified"):
             alg, server = make(cls, policy)
             alg.aggregate(server, uploads)
@@ -51,13 +49,16 @@ def test_expert_framework():
             for key, value in server.state.items():
                 if not base.EXPERT_PARAM_PATTERN.match(key):
                     assert torch.equal(value, expected[shared][key]), key
-                elif cls is FedAvg or (cls is ExpertActFedAvg and ".experts.0." in key):
+                elif cls is FedAvg:
                     assert torch.equal(value, expected[0.1][key]), key
-                elif cls is ExpertActFedAvg and ".experts.1." in key:
-                    delta = torch.zeros_like(value)
-                    for i in ids:
-                        delta.add_(models[i][key] - state[key], alpha=(i+1)/6)
-                    assert torch.equal(value, state[key] + 0.1 * delta), key
+
+    old.log_expert_dispatch = False
+    assert not base.needs_activation_counts(old)
+    old.expert_rho_mode = "activation_count"
+    assert base.needs_activation_counts(old)
+    old.expert_rho_mode = "sample_count"
+    old.algorithm_needs_activation_counts = True
+    assert base.needs_activation_counts(old)
 
     class Probe(base.ExpertAggregator):
         def aggregate_expert(self, ctx):
@@ -78,4 +79,4 @@ def test_expert_framework():
 
 if __name__ == "__main__":
     test_expert_framework()
-    print("PASS: legacy and unified steps, activation fallback, per-group history")
+    print("PASS: legacy and unified steps, activation count selection, per-group history")
