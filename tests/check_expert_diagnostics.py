@@ -8,9 +8,15 @@ import random
 import tempfile
 from pathlib import Path
 
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "algorithms"))
+sys.path.insert(0, str(ROOT))
+
 import base
 import expert_craft
-import expert_diagnostics as diag
+from diagnostics import expert_diagnostics as diag
 import numpy as np
 import torch
 from torchvision import transforms

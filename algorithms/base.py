@@ -1473,7 +1473,10 @@ def FL_train(cfg, server, clients, dataset):
     log = prepare(cfg, clients, server, dataset)
     diagnostics = None
     if getattr(cfg, "expert_diagnostics", False):
-        from expert_diagnostics import Diagnostics
+        # Direct execution of algorithms/*.py only adds algorithms/ to sys.path.
+        if _repo_root() not in sys.path:
+            sys.path.insert(0, _repo_root())
+        from diagnostics.expert_diagnostics import Diagnostics
         diagnostics = clients.diagnostics = Diagnostics(cfg, dataset, server.model)
     train_start_time = time.time()
     log.info(f"\n-----Start training ({cfg.device})-----")

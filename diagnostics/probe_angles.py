@@ -1,7 +1,13 @@
 """Synthetic rank cutoff probe at the actual FC1 width, CPU float32."""
 import math
 import torch
-from conflict_core import project
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "algorithms"))
+
+from expert_conflict import project
 
 torch.set_num_threads(2)
 for deg in [5, 2]:

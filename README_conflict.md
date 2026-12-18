@@ -1,10 +1,10 @@
 # 冲突感知共识投影实验
 
-针对 hallowolrd/CRAFT 的 clean_top2_diagnostics 分支 d779fad。把压缩包内容放在仓库根目录，沿用原训练环境。依赖原有 algorithms/base.py、algorithms/expert_craft.py、run_reliable.py 和 cfgs/cifar10_switch_vit_official.yaml。无需运行可靠性实验。没有改动已有文件。请在根目录执行。
+在仓库根目录执行。投影求解已合并到 algorithms/expert_conflict.py，批量脚本复用 run_reliable.py 的结果对比函数。无需运行可靠性实验。
 
 ```bash
-python algorithms/probe_angles.py
-python algorithms/test_conflict.py
+python diagnostics/probe_angles.py
+python tests/test_conflict.py
 python run_conflict.py --seed 77 --T 9 --modes original
 python run_conflict.py --seed 77 --T 500 --tau 0.01
 ```

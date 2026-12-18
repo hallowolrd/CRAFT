@@ -5,6 +5,12 @@ from types import SimpleNamespace
 
 import torch
 
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "algorithms"))
+
 import base
 from expert_craft import ExpertCRAFT
 from fedavg import FedAvg
@@ -12,7 +18,7 @@ from fedavg import FedAvg
 
 def config(name, unified=False, override=None):
     suffix = "unified" if unified else "official"
-    args = argparse.Namespace(cfg=f"cfgs/cifar10_switch_vit_{suffix}.yaml",
+    args = argparse.Namespace(cfg=str(ROOT / f"cfgs/cifar10_switch_vit_{suffix}.yaml"),
                               shared_server_lr=override)
     return base.load_cfg(args, algorithm_name=name)
 

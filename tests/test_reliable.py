@@ -1,4 +1,10 @@
 import copy
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "algorithms"))
+
 from expert_craft import ExpertCRAFT
 import torch
 from types import SimpleNamespace
@@ -18,7 +24,7 @@ def test_reliable():
     torch.testing.assert_close(d,direct,atol=1e-11,rtol=1e-11)
     assert torch.equal(soft_update(U,rho,h,r*0,.1),h)
     print('direct solve max error',float((d-direct).abs().max()))
-    cfg=OmegaConf.load('cfgs/cifar10_switch_vit_official.yaml')
+    cfg=OmegaConf.load(ROOT / 'cfgs/cifar10_switch_vit_official.yaml')
     cfg.update(dict(device='cpu',num_classes=10,m=200,bs=2,sample_weights=[.005]*200,
                     rel_lambda=.1,rel_mode='task',expert_rho_mode='sample_count'))
     model=base.build_switch_vit(cfg)

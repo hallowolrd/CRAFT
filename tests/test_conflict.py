@@ -1,4 +1,10 @@
 import copy
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "algorithms"))
+
 from expert_craft import ExpertCRAFT
 from types import SimpleNamespace
 import torch
@@ -30,7 +36,7 @@ def test_conflict():
         assert torch.isfinite(d).all() and abs(float(s['C'])-int(sign<0))<1e-12
         if sign<0:
             assert d.norm()<1e-10
-    cfg = OmegaConf.load('cfgs/cifar10_switch_vit_official.yaml')
+    cfg = OmegaConf.load(ROOT / 'cfgs/cifar10_switch_vit_official.yaml')
     cfg.update(dict(device='cpu',num_classes=10,m=200,bs=2,sample_weights=[.005]*200,
                     conflict_tau=.01, conflict_mode='full', expert_rho_mode='sample_count'))
     model = base.build_switch_vit(cfg)

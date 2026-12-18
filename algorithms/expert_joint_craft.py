@@ -27,13 +27,17 @@ from collections import OrderedDict
 from typing import List
 
 import base
-from expert_craft import ExpertCRAFT
 
 ALGORITHM_NAME = "expert_joint_craft"
 
 
-class ExpertJointCRAFT(ExpertCRAFT):
+class ExpertJointCRAFT(base.ExpertAggregator):
     """CRAFT on 12 joint expert-FFN groups, sample-weighted FedAvg elsewhere."""
+
+    def aggregate_expert(self, ctx):
+        return self._solve_layer_group_update(
+            ctx.client_updates, ctx.weights, ctx.previous_update, ctx.normalize_weights
+        )
 
     def _build_groups(self) -> None:
         """Build the standard layer groups, then merge fc1+fc2 per expert."""

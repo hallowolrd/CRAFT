@@ -1,11 +1,11 @@
 # 可靠性感知专家聚合
 
-适配 hallowolrd/CRAFT 的 clean_top2_diagnostics 分支。解压到仓库根目录，保留原有 algorithms/base.py、algorithms/expert_craft.py 和 cfgs/cifar10_switch_vit_official.yaml。使用仓库原训练环境。未包含 CIFAR-10 数据或训练结果。
+在仓库根目录使用原训练环境执行，聚合方法位于 algorithms/expert_reliable.py。
 
 ## 运行
 
 ```bash
-python algorithms/test_reliable.py
+python tests/test_reliable.py
 python run_reliable.py --seed 77 --T 500 --lam 0.1
 ```
 

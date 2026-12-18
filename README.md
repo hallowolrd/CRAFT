@@ -24,7 +24,12 @@ This repository implements **CRAFT**, a federated learning framework designed fo
 │   ├── base.py                # 公共框架：配置、数据、模型、客户端、训练循环、CRAFT 求解器、日志
 │   ├── fedavg.py              # 样本量加权 FedAvg 基线
 │   ├── craft.py               # CRAFT（全模型）
-│   └── expert_craft.py        # 专家 FFN 走 CRAFT，其余 FedAvg
+│   ├── expert_craft.py        # 每个专家的 FC1、FC2 分开投影
+│   ├── expert_joint_craft.py  # 对同一专家的 FC1、FC2 联合投影
+│   ├── expert_reliable.py     # 可靠性感知聚合
+│   └── expert_conflict.py     # 冲突感知聚合，包含投影求解
+├── diagnostics/               # Top-2 只读诊断、合成角度实验
+├── tests/                     # 框架、算法及诊断回归测试
 ├── cfgs/                      # 实验 YAML 配置
 ├── dataset/                   # 数据集文件
 └── 200抽20结果/               # 既有实验结果
@@ -72,6 +77,17 @@ python algorithms/fedavg.py --cfg cfgs/cifar10_switch_vit_unified.yaml --server_
 
 旧命令继续使用 `cfgs/cifar10_switch_vit_official.yaml`。未配置策略时默认为 legacy。显式传入 `--shared_server_lr 1.0` 也可切换到统一模式。两种模式的专家步长均由 `--server_lr` 控制。做对比时核对 config_used.yaml 的 effective_shared_server_lr 和 effective_expert_server_lr。全模型 craft.py 对全部参数做投影，不适用共享 FedAvg，请使用原配置。
 
+## 共享参数与诊断
+
+四个 expert_ 入口都继承 base.ExpertAggregator。每轮由 base.py 中的 _shared_fedavg_state 调用 sample_weighted_fedavg_state，跳过专家参数，对其余浮点参数按本轮客户端样本量加权。路由器、注意力层和分类头均走这条路径。fedavg.py 直接调用同一个加权函数。craft.py 对全模型做 CRAFT。
+
+运行 expert_craft.py 时可加 `--expert_diagnostics true` 开启 diagnostics/expert_diagnostics.py 中的只读探针。以下检查无需下载数据。
+
+```bash
+python tests/check_expert_diagnostics.py
+python diagnostics/probe_angles.py
+```
+
 ## 新增专家聚合算法
 
 在 algorithms 下新增一个文件即可。以下示例复用原版投影，可直接替换方法体。
@@ -91,7 +107,7 @@ if __name__ == "__main__":
 
 框架逐组调用 aggregate_expert，输入每行是全局参数减去对应客户端参数。返回一维、未乘步长的更新，框架负责减去该更新乘以专家步长、保存历史并写回模型。ctx.weights 按 expert_rho_mode 构造。ctx.previous_update 为该组上轮的未缩放更新，首轮为 None。ctx 还提供 round_id、group_key、block_id、expert_id、fc_name、client_ids、previous_client_ids 和 token_counts。需要路由计数时设置类属性 requires_activation_counts = True。无需在 base.py 注册新算法。
 
-在仓库根目录运行 `python algorithms/test_expert_framework.py` 检查两种步长策略、路由计数开关及跨轮历史。另有 `python algorithms/test_conflict.py` 和 `python algorithms/test_reliable.py`。
+在仓库根目录运行 `python tests/test_expert_framework.py` 检查两种步长策略、路由计数开关及跨轮历史。另有 `python tests/test_conflict.py` 和 `python tests/test_reliable.py`。
 
 ## Citation
 
