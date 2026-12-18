@@ -7,16 +7,14 @@ from pathlib import Path
 
 import torch
 import base
-from expert_craft import ExpertCRAFT
 from conflict_core import MODES, project
 
 
-class ConflictCRAFT(ExpertCRAFT):
+class ConflictCRAFT(base.ExpertAggregator):
     def __init__(self, cfg, model):
         super().__init__(cfg, model)
         if self.expert_rho_mode != 'sample_count' or getattr(cfg, 'expert_diagnostics', False):
             raise ValueError('Use sample_count without expert_diagnostics')
-        self.tick = 0
         self.rows = []
 
     @torch.no_grad()
@@ -33,20 +31,16 @@ class ConflictCRAFT(ExpertCRAFT):
                 if f.tell() == 0:
                     w.writeheader()
                 w.writerows(self.rows)
-        self.tick += 1
 
-    def _stack_group_updates(self, group, *args, **kwargs):
-        self.key = group['key']
-        return super()._stack_group_updates(group, *args, **kwargs)
-
-    def _solve_layer_group_update(self, layer_client_updates, selected_client_weights,
-                                  previous_layer_update, normalize_weights=True):
-        if not normalize_weights:
+    def aggregate_expert(self, ctx):
+        if not ctx.normalize_weights:
             raise ValueError('Normalized sample weights required')
-        g = layer_client_updates
+        g = ctx.client_updates
+        selected_client_weights = ctx.weights
+        previous_layer_update = ctx.previous_update
         norms = torch.linalg.vector_norm(g, dim=1)
         if not torch.isfinite(norms).all():
-            raise FloatingPointError(self.key)
+            raise FloatingPointError(ctx.group_key)
         mask = norms > 0
         n = int(mask.sum())
         mode = self.cfg.conflict_mode
@@ -66,8 +60,8 @@ class ConflictCRAFT(ExpertCRAFT):
             stats = dict(norm=d.norm())
         values = {k:float(v) for k,v in stats.items() if v is not None}
         if not all(map(math.isfinite, values.values())):
-            raise FloatingPointError(self.key)
-        self.rows.append(dict(round=self.tick, group=self.key, mode=mode, usable=n, **values))
+            raise FloatingPointError(ctx.group_key)
+        self.rows.append(dict(round=ctx.round_id, group=ctx.group_key, mode=mode, usable=n, **values))
         return d
 
 

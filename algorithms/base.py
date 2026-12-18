@@ -80,7 +80,8 @@ DEFAULT_CONFIG = {
 
     # ---- 服务端聚合 ----
     "server_lr": 0.1,
-    "shared_server_lr": 1.0,  # expert_craft 非专家参数的 FedAvg 步长
+    "shared_server_lr": 1.0,
+    "shared_step_policy": "legacy",  # preserve old FedAvg commands
     "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform / *_unnorm / sample_activation_count*
     "log_expert_dispatch": True,
 
@@ -185,6 +186,13 @@ def load_cfg(arg, algorithm_name=None):
                 "expert_craft, expert_act_fedavg."
             )
         cfg.alg = cfg_alg_base
+
+    if arg_cmd.get("shared_server_lr") is not None:
+        cfg.shared_step_policy = "unified"
+    if cfg.shared_step_policy not in ("legacy", "unified"):
+        raise ValueError("shared_step_policy must be legacy or unified")
+    if cfg.alg == CRAFT_ALG and cfg.shared_step_policy == "unified":
+        raise ValueError("Full-model CRAFT has no shared FedAvg step. Use expert_craft.")
 
     cfg_protocol = str(getattr(cfg, "data_protocol", "") or "").lower()
     if cfg_protocol not in SUPPORTED_PROTOCOLS:
@@ -356,7 +364,9 @@ def args_parser():
     args.add_argument("--diag_images", type=int, help="Training images per probe split (default 256)")
     args.add_argument("--diag_cap", type=int, help="Maximum tokens per pair (default 512)")
     args.add_argument("--diag_min", type=int, help="Minimum tokens per pair (default 8)")
-    args.add_argument("--server_lr", type=float, help="server-side CRAFT update scale")
+    args.add_argument("--server_lr", type=float, help="Expert step (all tensors for full CRAFT)")
+    args.add_argument("--shared_server_lr", type=float,
+                      help="Explicit shared FedAvg step for all split baselines, including FedAvg")
     args.add_argument("--bs", type=int, help="size of local mini-batches")
     args.add_argument("--E", type=int, help="number of epochs")
     args.add_argument("--T", type=int, help="number of training rounds")
@@ -1053,7 +1063,6 @@ def init_model(cfg, requires_grad=True):
     model.loss = get_loss_func(cfg)
     cfg.dir_res = create_folder(cfg)
     get_logger(cfg.dir_res)
-    save_config(cfg)
 
     model.requires_grad_(requires_grad)
     return model.to(cfg.device)
@@ -1796,7 +1805,7 @@ def move_batch_to_device(batch, device):
 class Aggregator:
     """服务端聚合策略接口。
 
-    新增算法只需继承该类（或 ``CRAFTBase``），实现 ``aggregate(server, res_clients)``，
+    专家算法继承 ExpertAggregator，实现 aggregate_expert(ctx)。全模型算法实现 aggregate，
     并在文件末尾通过 ``base.main(ALGORITHM_NAME, build_aggregator)`` 启动。
     """
 
@@ -1813,6 +1822,13 @@ class Aggregator:
         raise NotImplementedError
 
 
+def shared_step(cfg, legacy_single_step=False):
+    """Only the two original averaging baselines historically tied both steps."""
+    if legacy_single_step and getattr(cfg, "shared_step_policy", "legacy") == "legacy":
+        return float(cfg.server_lr)
+    return float(getattr(cfg, "shared_server_lr", 1.0))
+
+
 @torch.no_grad()
 def sample_weighted_fedavg_state(
     current_state: Dict[str, torch.Tensor],
@@ -1822,6 +1838,7 @@ def sample_weighted_fedavg_state(
     step: float,
     skip_names: Optional[set] = None,
     only_names: Optional[set] = None,
+    expert_step: Optional[float] = None,
 ) -> Dict[str, torch.Tensor]:
     """按样本量加权做 FedAvg 参数更新（供各算法复用）。
 
@@ -1847,7 +1864,8 @@ def sample_weighted_fedavg_state(
         update = torch.zeros_like(current)
         for client_id, weight in zip(selected, weights, strict=True):
             update.add_(client_state_by_id[client_id][name] - current, alpha=weight / total_weight)
-        next_state[name] = current + step * update
+        scale = expert_step if expert_step is not None and EXPERT_PARAM_PATTERN.match(name) else step
+        next_state[name] = current + scale * update
     return next_state
 
 
@@ -2317,6 +2335,396 @@ class CRAFTBase(Aggregator):
         return torch.stack(rows, dim=0)
 
 
+@dataclass(frozen=True)
+class ExpertContext:
+    """One FC group. Rows are global minus local, ordered like client_ids.
+
+    weights follows expert_rho_mode (sample shares by default). The previous
+    update is the unscaled solver output. Treat all input tensors as read-only.
+    """
+    round_id: int
+    group_key: str
+    block_id: int
+    expert_id: int
+    fc_name: str
+    client_ids: Tuple[int, ...]
+    previous_client_ids: Tuple[int, ...]
+    client_updates: torch.Tensor
+    weights: torch.Tensor
+    normalize_weights: bool
+    previous_update: Optional[torch.Tensor]
+    token_counts: Optional[dict]
+
+
+class ExpertAggregator(CRAFTBase):
+    """Shared FedAvg, group construction, history and model writeback."""
+
+    legacy_single_step = False
+
+    def weight_mode(self, cfg):
+        return resolve_expert_rho_mode(cfg)
+
+    def aggregate_expert(self, ctx: ExpertContext) -> torch.Tensor:
+        """Return one flat, unscaled update. The framework subtracts it."""
+        raise NotImplementedError
+
+    def __init__(self, cfg, model: torch.nn.Module):
+        """Build the CRAFT layer groups and split them into expert/shared sets."""
+        super().__init__(cfg, model)
+        self.expert_step_size = float(getattr(cfg, "server_lr", 0.1))
+        self.shared_step_size = shared_step(cfg, self.legacy_single_step)
+        # The history is kept per expert group instead of as one flat vector.
+        self.round_id = 0
+        self.previous_client_ids: Tuple[int, ...] = ()
+        self.previous_expert_updates: Dict[str, torch.Tensor] = {}
+        # rho source for the 24 expert groups: "sample_count" (train images) or
+        # "activation_count" (tokens dispatched to that layer/expert this round).
+        self.expert_rho_mode = self.weight_mode(cfg)
+        # Counters for the activation rho variant logs.
+        self._activation_rounds = 0
+        self._activation_zero_weight_groups = 0
+        self._build_groups()
+        if not self.expert_group_ids:
+            raise ValueError("No expert parameter groups were found for expert aggregation.")
+        self._log_group_summary()
+
+    # -------------------------------------------------------------- aggregate
+    @torch.no_grad()
+    def aggregate(self, server, res_clients: dict) -> None:
+        """Aggregate shared tensors once and delegate each expert group."""
+        selected_client_ids = self._resolve_selected_client_ids(server.cfg.m, res_clients)
+        current_state = server.state
+        client_state_by_id = res_clients["models"]
+        device = next(server.model.parameters()).device
+
+        missing = [cid for cid in selected_client_ids if cid not in client_state_by_id]
+        if missing:
+            raise KeyError(f"Missing local model states for clients: {missing}")
+
+        # The CRAFT alignment target can be the per-client sample count, this
+        # round's token dispatch counts, or a uniform target; *_unnorm variants
+        # keep raw values and skip solver-side normalization.
+        normalize_rho = self.expert_rho_mode not in UNNORMALIZED_RHO_MODES
+        rho_token_counts = None
+        if self.expert_rho_mode in TOKEN_COUNT_RHO_MODES:
+            rho_token_counts = res_clients.get("expert_token_counts")
+            if rho_token_counts is None:
+                raise KeyError(
+                    "activation-count weighted expert updates require "
+                    "res_clients['expert_token_counts'] from the client pass."
+                )
+            absent = [cid for cid in selected_client_ids if cid not in rho_token_counts]
+            if absent:
+                raise KeyError(f"Missing expert token counts for clients: {absent}")
+            self._activation_rounds += 1
+
+        rho_layer_token_totals = None
+        if self.expert_rho_mode == "activation_count_unnorm":
+            rho_layer_token_totals = self._layer_token_totals(
+                rho_token_counts, selected_client_ids
+            )
+
+        # Shared parameters: sample-count weighted FedAvg with step 1.0.
+        next_state = self._shared_fedavg_state(
+            current_state=current_state,
+            client_state_by_id=client_state_by_id,
+            selected_client_ids=selected_client_ids,
+        )
+
+        client_ids = tuple(selected_client_ids)
+        # Each group is stacked on its own so peak GPU memory stays at one
+        # group (100 x 263,168) instead of the full expert vector.
+        next_history: Dict[str, torch.Tensor] = {}
+        for group_id in self.expert_group_ids:
+            group = self.groups[group_id]
+            group_client_updates = self._stack_group_updates(
+                group=group,
+                client_state_by_id=client_state_by_id,
+                current_state=current_state,
+                selected_client_ids=selected_client_ids,
+                device=device,
+            )
+            if self.expert_rho_mode == "uniform":
+                selected_client_weights = self._make_uniform_client_weights(
+                    selected_client_ids,
+                    like=group_client_updates,
+                )
+            elif self.expert_rho_mode == "uniform_unnorm":
+                selected_client_weights = self._make_global_uniform_client_weights(
+                    selected_client_ids,
+                    server.cfg.m,
+                    like=group_client_updates,
+                )
+            elif self.expert_rho_mode == "sample_count_unnorm":
+                selected_client_weights = self._make_selected_client_weights(
+                    all_client_weights=server.cfg.sample_weights,
+                    selected_client_ids=selected_client_ids,
+                    like=group_client_updates,
+                    normalize=False,
+                )
+            elif self.expert_rho_mode in (
+                "sample_activation_count",
+                "sample_activation_count_normalized",
+            ):
+                sample_share = self._make_selected_client_weights(
+                    all_client_weights=server.cfg.sample_weights,
+                    selected_client_ids=selected_client_ids,
+                    like=group_client_updates,
+                    normalize=True,
+                )
+                activation_share = self._activation_client_weights(
+                    group_key=group["key"],
+                    token_counts=rho_token_counts,
+                    selected_client_ids=selected_client_ids,
+                    like=group_client_updates,
+                    normalize=True,
+                )
+                product_weights = sample_share * activation_share
+                if self.expert_rho_mode == "sample_activation_count_normalized":
+                    selected_client_weights = self._normalize_client_weights(
+                        product_weights
+                    )
+                else:
+                    selected_client_weights = product_weights
+            elif self.expert_rho_mode in TOKEN_COUNT_RHO_MODES:
+                layer_token_total = None
+                if rho_layer_token_totals is not None:
+                    block_index, _ = parse_expert_group_key(group["key"])
+                    layer_token_total = rho_layer_token_totals.get(block_index, 0.0)
+                selected_client_weights = self._activation_client_weights(
+                    group_key=group["key"],
+                    token_counts=rho_token_counts,
+                    selected_client_ids=selected_client_ids,
+                    like=group_client_updates,
+                    normalize=normalize_rho,
+                    layer_token_total=layer_token_total,
+                )
+            else:
+                selected_client_weights = self._make_selected_client_weights(
+                    all_client_weights=server.cfg.sample_weights,
+                    selected_client_ids=selected_client_ids,
+                    like=group_client_updates,
+                )
+            key = group["key"]
+            block, expert = parse_expert_group_key(key)
+            layer_update = self.aggregate_expert(ExpertContext(
+                round_id=self.round_id, group_key=key, block_id=block,
+                expert_id=expert, fc_name=key.rsplit(".", 1)[1],
+                client_ids=client_ids, previous_client_ids=self.previous_client_ids,
+                client_updates=group_client_updates, weights=selected_client_weights,
+                normalize_weights=normalize_rho,
+                previous_update=self.previous_expert_updates.get(key),
+                token_counts=res_clients.get("expert_token_counts"),
+            ))
+            if layer_update.shape != (group_client_updates.size(1),):
+                raise ValueError(f"Invalid update shape for {key}: {layer_update.shape}")
+            del group_client_updates
+            next_history[group["key"]] = layer_update.detach().clone()
+
+            cursor = 0
+            for name, shape, numel in group["specs"]:
+                block = layer_update[cursor : cursor + numel].view(shape)
+                cursor += numel
+                target = current_state[name]
+                scaled = (self.expert_step_size * block).to(target.device)
+                next_state[name] = target - scaled
+
+
+        if rho_token_counts is not None:
+            self._log_activation_summary(rho_token_counts, selected_client_ids)
+
+        apply_model_state(server.model, next_state)
+        server.state = server.model.state_dict()
+        self.previous_expert_updates = next_history
+        self.previous_client_ids = client_ids
+        self.round_id += 1
+
+    def _layer_token_totals(
+        self,
+        token_counts: Dict[int, Dict[int, List[int]]],
+        selected_client_ids: Sequence[int],
+    ) -> Dict[int, float]:
+        """Total dispatched tokens per MoE layer across all experts of selected clients."""
+        totals: Dict[int, float] = {}
+        for client_id in selected_client_ids:
+            for block_index, values in token_counts[client_id].items():
+                key = int(block_index)
+                totals[key] = totals.get(key, 0.0) + float(sum(values))
+        return totals
+
+    def _activation_client_weights(
+        self,
+        group_key: str,
+        token_counts: Dict[int, Dict[int, List[int]]],
+        selected_client_ids: Sequence[int],
+        like: torch.Tensor,
+        normalize: bool = True,
+        layer_token_total: Optional[float] = None,
+    ) -> torch.Tensor:
+        """Per-group rho built from this round's token dispatch counts.
+
+        The counts are raw dispatch totals, so both the client's image count and
+        its routing preference for this expert are reflected. The solver applies
+        its usual non-zero-update filter and re-normalises over that subset, so
+        the result matches ``train_images / sum over V`` for the sample variant.
+        """
+        block_index, expert_index = parse_expert_group_key(group_key)
+        raw_weights = []
+        for client_id in selected_client_ids:
+            layer_counts = token_counts[client_id].get(block_index)
+            if layer_counts is None:
+                raise KeyError(
+                    f"Client {client_id} reported no expert counts for block {block_index}."
+                )
+            if expert_index >= len(layer_counts):
+                raise ValueError(
+                    f"Client {client_id} reported {len(layer_counts)} experts for block "
+                    f"{block_index}, cannot index expert {expert_index}."
+                )
+            raw_weights.append(float(layer_counts[expert_index]))
+        weights = like.new_tensor(raw_weights)
+        if float(weights.sum()) <= 0:
+            # The normalized solver falls back to uniform weights; count it so
+            # the run log shows how often the activation target degenerates.
+            self._activation_zero_weight_groups += 1
+        if normalize:
+            return self._normalize_client_weights(weights)
+        if layer_token_total is None:
+            raise ValueError("activation_count_unnorm requires layer_token_total.")
+        total = float(layer_token_total)
+        if total <= 0.0:
+            return torch.zeros_like(weights)
+        return weights / total
+
+    def _log_activation_summary(
+        self,
+        token_counts: Dict[int, Dict[int, List[int]]],
+        selected_client_ids: Sequence[int],
+    ) -> None:
+        """Log dispatch totals and activation-vs-sample rho gaps every save_freq rounds."""
+        every = int(getattr(self.cfg, "save_freq", 25) or 25)
+        if every <= 0:
+            return
+        # Always log the first round so the routing distribution is visible early.
+        if self._activation_rounds != 1 and self._activation_rounds % every != 0:
+            return
+
+        sample_raw = [float(self.cfg.sample_weights[client_id]) for client_id in selected_client_ids]
+        sample_total = sum(sample_raw)
+        sample_rho = (
+            [w / sample_total for w in sample_raw]
+            if sample_total > 0
+            else [1.0 / len(sample_raw)] * len(sample_raw)
+        )
+
+        lines = [
+            f"==== activation rho | round {self._activation_rounds} ====",
+            f"selected clients: {len(selected_client_ids)} | "
+            f"zero-weight expert groups so far: {self._activation_zero_weight_groups}",
+        ]
+        block_indices = sorted(
+            {block for client_id in selected_client_ids for block in token_counts[client_id]}
+        )
+        for block_index in block_indices:
+            columns = [
+                token_counts[client_id].get(block_index, []) for client_id in selected_client_ids
+            ]
+            num_experts = max((len(column) for column in columns), default=0)
+            totals = [
+                sum(column[expert] for column in columns if len(column) > expert)
+                for expert in range(num_experts)
+            ]
+            zero_dispatch = sum(1 for column in columns if not column or sum(column) == 0)
+            gaps = []
+            for expert in range(num_experts):
+                raw = [
+                    float(column[expert]) if len(column) > expert else 0.0
+                    for column in columns
+                ]
+                total = sum(raw)
+                act_rho = [w / total for w in raw] if total > 0 else sample_rho
+                gaps.append(max(abs(a - b) for a, b in zip(act_rho, sample_rho, strict=True)))
+            if not gaps:
+                lines.append(f"  block {block_index}: no dispatch recorded")
+                continue
+            lines.append(
+                f"  block {block_index}: tokens per expert {totals} | "
+                f"zero-dispatch clients {zero_dispatch}/{len(selected_client_ids)} | "
+                f"max |activation rho - sample rho| {max(gaps):.4f}"
+            )
+
+        dir_res = getattr(self.cfg, "dir_res", None)
+        if dir_res:
+            try:
+                log = get_logger(dir_res)
+                for line in lines:
+                    log.info(line)
+                return
+            except OSError:
+                pass
+        for line in lines:
+            print(line, flush=True)
+
+    @torch.no_grad()
+    def _shared_fedavg_state(
+        self,
+        current_state: Dict[str, torch.Tensor],
+        client_state_by_id: Dict[int, Dict[str, torch.Tensor]],
+        selected_client_ids: Sequence[int],
+    ) -> Dict[str, torch.Tensor]:
+        """Sample-weighted FedAvg update for every non-expert tensor."""
+        return sample_weighted_fedavg_state(
+            current_state=current_state,
+            client_state_by_id=client_state_by_id,
+            selected_client_ids=selected_client_ids,
+            client_weights=self.cfg.sample_weights,
+            step=self.shared_step_size,
+            skip_names=self.expert_names,
+        )
+
+    # ------------------------------------------------------------------- logs
+    def summary_lines(self) -> List[str]:
+        """Return a human-readable description of the parameter split."""
+        lines = [f"==== {self.method_name()} parameter split ===="]
+        lines.append(
+            f"total parameters: {self.total_numel:,} | CRAFT layer groups: {len(self.groups)}"
+        )
+        lines.append(
+            f"expert groups: {len(self.expert_group_ids)} ({self.expert_numel:,} params, "
+            f"server step {self.expert_step_size:g}) | shared groups: "
+            f"{len(self.shared_group_ids)} ({self.total_numel - self.expert_numel:,} params, "
+            f"FedAvg server step {self.shared_step_size:g})"
+        )
+        lines.append(f"input weight mode: {self.expert_rho_mode}")
+        for group in self.groups:
+            tag = "Expert" if group["is_expert"] else "FedAvg"
+            lines.append(f"  [{tag:>6s}] {group['key']:<44s} {group['numel']:>10,d}")
+        router_keys = [g["key"] for g in self.groups if g["key"].endswith(".ffn.router")]
+        if router_keys:
+            lines.append(
+                "router groups (must be FedAvg): "
+                + ", ".join(router_keys)
+                + " | all shared: "
+                + str(all(not g["is_expert"] for g in self.groups if g["key"] in router_keys))
+            )
+        return lines
+
+    def _log_group_summary(self) -> None:
+        """Write the parameter split into the run log (best effort)."""
+        lines = self.summary_lines()
+        dir_res = getattr(self.cfg, "dir_res", None)
+        if dir_res:
+            try:
+                log = get_logger(dir_res)
+                for line in lines:
+                    log.info(line)
+                return
+            except OSError:
+                pass
+        for line in lines:
+            print(line, flush=True)
+
+
 # ============================================================================
 # 9. 服务端与入口（原 fed/server.py + main_train.py）
 # ============================================================================
@@ -2335,6 +2743,10 @@ class Server:
             self.algorithm, "requires_activation_counts", False
         ):
             cfg.algorithm_needs_activation_counts = True
+        if hasattr(self.algorithm, "shared_step_size"):
+            cfg.effective_shared_server_lr = self.algorithm.shared_step_size
+            cfg.effective_expert_server_lr = self.algorithm.expert_step_size
+        save_config(cfg)
         self.active_clients = None
 
     def select_clients(self, frac):

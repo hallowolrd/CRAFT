@@ -1,4 +1,4 @@
-"""Sample-count weighted FedAvg baseline (server-side step ``server_lr``).
+"""Sample-count weighted FedAvg baseline with optional separate shared step.
 
 所有公共实验流程由 base.py 负责；本文件只包含等权/样本量加权聚合策略及入口。
 """
@@ -14,7 +14,9 @@ class FedAvg(base.Aggregator):
     """Sample-count weighted local-update averaging with the configured server step."""
 
     def __init__(self, cfg, model):
-        self.cfg = cfg
+        super().__init__(cfg, model)
+        self.expert_step_size = float(cfg.server_lr)
+        self.shared_step_size = base.shared_step(cfg, legacy_single_step=True)
 
     def aggregate(self, server, res_clients: dict) -> None:
         """Apply the sample-weighted local update with the configured server step."""
@@ -24,7 +26,8 @@ class FedAvg(base.Aggregator):
             client_state_by_id=res_clients["models"],
             selected_client_ids=selected,
             client_weights=server.cfg.sample_weights,
-            step=float(server.cfg.server_lr),
+            step=self.shared_step_size,
+            expert_step=self.expert_step_size,
         )
         base.apply_model_state(server.model, next_state)
         server.state = server.model.state_dict()

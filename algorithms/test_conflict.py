@@ -1,8 +1,9 @@
 import copy
+from expert_craft import ExpertCRAFT
 from types import SimpleNamespace
 import torch
 from omegaconf import OmegaConf
-from expert_conflict import base, ExpertCRAFT, ConflictCRAFT, MODES, project
+from expert_conflict import base, ConflictCRAFT, MODES, project
 
 
 def test_conflict():

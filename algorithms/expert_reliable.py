@@ -1,4 +1,4 @@
-"""Additive entry point for clean_top2_diagnostics. Original files stay intact."""
+"""Reliability-weighted expert projection using the shared expert framework."""
 import argparse
 import csv
 import math
@@ -7,7 +7,6 @@ from pathlib import Path
 from contextlib import contextmanager
 import torch
 import base
-from expert_craft import ExpertCRAFT
 
 
 class CLSCounter:
@@ -74,7 +73,7 @@ def soft_update(U, rho, h, r, lam):
     return h + U.T @ (s * coeff)
 
 
-class ReliableCRAFT(ExpertCRAFT):
+class ReliableCRAFT(base.ExpertAggregator):
     requires_activation_counts = True
 
     def __init__(self, cfg, model):
@@ -83,7 +82,6 @@ class ReliableCRAFT(ExpertCRAFT):
             raise ValueError('Use sample_count and disable expert_diagnostics')
         if len(model.blocks) != 6 or list(cfg.moe_layers) != [1,3,5]:
             raise ValueError('Expected 6 blocks with MoE at 1,3,5')
-        self.round_id = 0
         self.rows = []
         if cfg.rel_mode == 'task':
             last = model.blocks[5].ffn
@@ -94,36 +92,22 @@ class ReliableCRAFT(ExpertCRAFT):
 
     @torch.no_grad()
     def aggregate(self, server, res_clients):
-        self.counts = res_clients['expert_token_counts']
         self.rows.clear()
-        try:
-            super().aggregate(server, res_clients)
-            if getattr(self.cfg, 'dir_res', None):
-                path = Path(self.cfg.dir_res) / 'reliability.csv'
-                with path.open('a', newline='') as f:
-                    w = csv.writer(f)
-                    if f.tell() == 0:
-                        w.writerow(['round','group','mode','lambda','usable','r_min','r_max','r_std','norm'])
-                    w.writerows(self.rows)
-            self.round_id += 1
-        finally:
-            self.counts = None
+        super().aggregate(server, res_clients)
+        if getattr(self.cfg, 'dir_res', None):
+            path = Path(self.cfg.dir_res) / 'reliability.csv'
+            with path.open('a', newline='') as f:
+                w = csv.writer(f)
+                if f.tell() == 0:
+                    w.writerow(['round','group','mode','lambda','usable','r_min','r_max','r_std','norm'])
+                w.writerows(self.rows)
 
-
-    def _stack_group_updates(self, group, client_state_by_id, current_state,
-                             selected_client_ids, device):
-        # Parent loops over expert groups sequentially and solves immediately.
-        self.key = group['key']
-        b,e = base.parse_expert_group_key(self.key)
+    def aggregate_expert(self, ctx):
+        b, e = ctx.block_id, ctx.expert_id
         use_cls = self.cfg.rel_mode == 'task' and b == 5
-        self.raw = [(self.counts[i].cls if use_cls else self.counts[i][b])[e]
-                    for i in selected_client_ids]
-        return super()._stack_group_updates(group, client_state_by_id, current_state,
-                                            selected_client_ids, device)
-
-    def _solve_layer_group_update(self, layer_client_updates, selected_client_weights,
-                                  previous_layer_update, normalize_weights=True):
-        g = layer_client_updates
+        raw = [(ctx.token_counts[i].cls if use_cls else ctx.token_counts[i][b])[e]
+               for i in ctx.client_ids]
+        g = ctx.client_updates
         norms = torch.linalg.vector_norm(g, dim=1)
         mask = norms > 0
         U = g[mask]
@@ -133,15 +117,15 @@ class ReliableCRAFT(ExpertCRAFT):
             stats = [None]*3
         else:
             U.div_(norms[mask,None])
-            rho = self._normalize_client_weights(selected_client_weights[mask])
-            h = self._normalized_reference_direction(previous_layer_update, g.size(1), g)
-            r = reliability(g.new_tensor(self.raw)[mask], self.cfg.rel_mode)
+            rho = self._normalize_client_weights(ctx.weights[mask])
+            h = self._normalized_reference_direction(ctx.previous_update, g.size(1), g)
+            r = reliability(g.new_tensor(raw)[mask], self.cfg.rel_mode)
             d = soft_update(U, rho, h, r, self.cfg.rel_lambda)
             stats = torch.stack([r.min(),r.max(),r.std(unbiased=False)]).tolist()
         norm = float(d.norm())
         if not math.isfinite(norm):
-            raise FloatingPointError(self.key)
-        self.rows.append([self.round_id,self.key,self.cfg.rel_mode,self.cfg.rel_lambda,n,*stats,norm])
+            raise FloatingPointError(ctx.group_key)
+        self.rows.append([ctx.round_id,ctx.group_key,self.cfg.rel_mode,self.cfg.rel_lambda,n,*stats,norm])
         return d
 
 

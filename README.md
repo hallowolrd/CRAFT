@@ -51,15 +51,42 @@ outputs/<run_name>/
 └── summary.json              # 完整训练摘要 + 诊断信息（init digest、dispatch 等）
 ```
 
+## 共享步长与复现
+
+新实验使用 `cfgs/cifar10_switch_vit_unified.yaml`（`shared_step_policy: unified`）。以下两个入口使用相同的客户端设置，专家步长为 0.1，共享参数按样本量做 FedAvg，步长为 1.0。
+
+```bash
+python algorithms/expert_craft.py --cfg cfgs/cifar10_switch_vit_unified.yaml --m 200 --frac 20
+python algorithms/expert_act_fedavg.py --cfg cfgs/cifar10_switch_vit_unified.yaml --m 200 --frac 20
+```
+
+| 入口 | 旧配置默认共享步长 | 统一配置默认共享步长 |
+| --- | --- | --- |
+| fedavg、expert_act_fedavg | 跟随 server_lr，默认 0.1 | 1.0 |
+| expert_craft、expert_conflict、expert_reliable | 1.0 | 1.0 |
+
+旧命令继续使用 `cfgs/cifar10_switch_vit_official.yaml`。未配置策略时默认为 legacy。显式传入 `--shared_server_lr 1.0` 也可切换到统一模式。两种模式的专家步长均由 `--server_lr` 控制。标准全步长 FedAvg 在统一配置下需传 `--server_lr 1.0`。做对比时核对 config_used.yaml 的 effective_shared_server_lr 和 effective_expert_server_lr。全模型 craft.py 对全部参数做投影，不适用共享 FedAvg，请使用原配置。
+
 ## 新增专家聚合算法
 
-只需在 `algorithms/` 下新增一个文件，无需修改 `base.py`：
+在 algorithms 下新增一个文件即可。以下示例复用原版投影，可直接替换方法体。
 
-1. `import base`；
-2. 继承 `base.Aggregator`（普通聚合）或 `base.CRAFTBase`（复用 CRAFT 分组与投影求解器），实现 `aggregate(self, server, res_clients)`；
-3. 提供 `build_aggregator(cfg, model)`，并在文件末尾调用 `base.main(ALGORITHM_NAME, build_aggregator)`。
+```python
+import base
 
-若算法在关闭 dispatch 日志时仍需要客户端 token 计数，在聚合器类上设置 `requires_activation_counts = True`。
+class MyExpert(base.ExpertAggregator):
+    def aggregate_expert(self, ctx):
+        return self._solve_layer_group_update(
+            ctx.client_updates, ctx.weights, ctx.previous_update, ctx.normalize_weights
+        )
+
+if __name__ == "__main__":
+    base.main("my_expert", MyExpert)
+```
+
+框架逐组调用 aggregate_expert，输入每行是全局参数减去对应客户端参数。返回一维、未乘步长的更新，框架负责减去该更新乘以专家步长、保存历史并写回模型。ctx.weights 按 expert_rho_mode 构造。ctx.previous_update 为该组上轮的未缩放更新，首轮为 None。ctx 还提供 round_id、group_key、block_id、expert_id、fc_name、client_ids、previous_client_ids 和 token_counts。需要路由计数时设置类属性 requires_activation_counts = True。无需在 base.py 注册新算法。
+
+在仓库根目录运行 `python algorithms/test_expert_framework.py` 检查两种步长策略、零激活回退及跨轮历史。另有 `python algorithms/test_conflict.py` 和 `python algorithms/test_reliable.py`。
 
 ## Citation
 

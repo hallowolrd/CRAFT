@@ -1,8 +1,9 @@
 import copy
+from expert_craft import ExpertCRAFT
 import torch
 from types import SimpleNamespace
 from omegaconf import OmegaConf
-from expert_reliable import base, ExpertCRAFT, ReliableCRAFT, capture_cls, soft_update, reliability
+from expert_reliable import base, ReliableCRAFT, capture_cls, soft_update, reliability
 
 def test_reliable():
     torch.set_num_threads(2)

@@ -29,46 +29,26 @@ from typing import Dict, List, Sequence, Tuple
 ALGORITHM_NAME = "expert_act_fedavg"
 
 
-class ExpertActFedAvg(base.Aggregator):
+class ExpertActFedAvg(base.ExpertAggregator):
     """Sample-weighted FedAvg for shared tensors, activation-weighted for experts."""
 
     requires_activation_counts = True
 
+    legacy_single_step = True
+
+    def weight_mode(self, cfg):
+        # Raw token weights and sample fallback are computed in Python precision.
+        return "sample_count"
+
     def __init__(self, cfg, model: torch.nn.Module):
-        self.cfg = cfg
-        state = model.state_dict()
-
-        slots: List[Tuple[int, int]] = []
-        expert_numel = 0
-        shared_numel = 0
-        for name, value in state.items():
-            match = base.EXPERT_PARAM_PATTERN.match(name)
-            if match is None:
-                shared_numel += int(value.numel())
-                continue
-            expert_numel += int(value.numel())
-            slot = (int(match.group("layer")), int(match.group("expert")))
-            if slot not in slots:
-                slots.append(slot)
-        self.slots: Tuple[Tuple[int, int], ...] = tuple(sorted(slots))
-        if not self.slots:
-            raise ValueError("expert_act_fedavg found no expert fc1/fc2 parameters")
-
-        self.expert_numel = expert_numel
-        self.shared_numel = shared_numel
+        super().__init__(cfg, model)
+        self.slots = tuple(sorted({
+            base.parse_expert_group_key(self.groups[i]["key"])
+            for i in self.expert_group_ids
+        }))
         self._rounds = 0
         self._fallback_rounds = 0
-        self._zero_count_rounds = 0
         self._first_log_done = False
-
-        self._emit(
-            [
-                f"expert_act_fedavg | expert slots {len(self.slots)} "
-                f"({expert_numel:,} params, activation weights) | shared params "
-                f"{shared_numel:,} (sample weights) | server step "
-                f"expert {float(cfg.server_lr):g} shared {float(cfg.server_lr):g}"
-            ]
-        )
 
     def _emit(self, lines: Sequence[str]) -> None:
         dir_res = getattr(self.cfg, "dir_res", None)
@@ -122,7 +102,6 @@ class ExpertActFedAvg(base.Aggregator):
     @torch.no_grad()
     def aggregate(self, server, res_clients: dict) -> None:
         selected = [int(cid) for cid in res_clients["selected_clients"]]
-        models = res_clients["models"]
         counts = res_clients.get("expert_token_counts")
         if counts is None:
             raise KeyError(
@@ -133,29 +112,20 @@ class ExpertActFedAvg(base.Aggregator):
         sample_alphas = self._sample_alphas(server, selected)
         act_alphas, fallback = self._activation_alphas(selected, counts, sample_alphas)
 
-        server_lr = float(self.cfg.server_lr)
-        current = server.state
-        next_state = {}
-        for name, cur in current.items():
-            if not cur.is_floating_point():
-                next_state[name] = cur
-                continue
-            match = base.EXPERT_PARAM_PATTERN.match(name)
-            if match is None:
-                alphas = sample_alphas
-            else:
-                alphas = act_alphas[(int(match.group("layer")), int(match.group("expert")))]
-            update = torch.zeros_like(cur)
-            for cid in selected:
-                alpha = alphas[cid]
-                if alpha:
-                    update.add_(models[cid][name] - cur, alpha=alpha)
-            next_state[name] = cur + server_lr * update
-
-        base.apply_model_state(server.model, next_state)
-        server.state = server.model.state_dict()
-
+        self._alphas = act_alphas
+        try:
+            super().aggregate(server, res_clients)
+        finally:
+            self._alphas = None
         self._log_round(selected, counts, act_alphas, sample_alphas, fallback)
+
+    def aggregate_expert(self, ctx):
+        alphas = self._alphas[ctx.block_id, ctx.expert_id]
+        update = torch.zeros_like(ctx.client_updates[0])
+        for cid, row in zip(ctx.client_ids, ctx.client_updates, strict=True):
+            if alphas[cid]:
+                update.add_(row, alpha=alphas[cid])
+        return update
 
     def _log_round(
         self,
