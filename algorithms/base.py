@@ -1504,6 +1504,7 @@ def FL_train(cfg, server, clients, dataset):
         server.aggregate(res_clients)
         if diagnostics is not None:
             diagnostics.after(t, server, res_clients)
+        del res_clients["models"]
 
         # Score the global model on the official 10,000-image test split.
         run_time = (time.time() - train_start_time) / 60
