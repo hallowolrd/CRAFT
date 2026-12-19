@@ -91,6 +91,7 @@ class ExpertGeometry(ExpertCRAFT):
             raise ValueError("Use sample_count and disable expert_diagnostics")
         self.moments = {}
         self.rows = []
+        self.csv_fields = None
         if self.mode != "G6":
             for layer in model.moe_layers():
                 RoutedMoments(layer)
@@ -115,7 +116,11 @@ class ExpertGeometry(ExpertCRAFT):
             self.moments.clear()
         if self.rows and getattr(self.cfg, "dir_res", None):
             with (Path(self.cfg.dir_res) / "geometry.csv").open("a", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=self.rows[0])
+                # Optional R4 fields are populated in a different order after
+                # round zero. Keep the original header for all later writes.
+                if self.csv_fields is None:
+                    self.csv_fields = tuple(self.rows[0])
+                writer = csv.DictWriter(f, fieldnames=self.csv_fields)
                 if not f.tell():
                     writer.writeheader()
                 writer.writerows(self.rows)

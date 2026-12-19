@@ -37,6 +37,8 @@ This repository implements **CRAFT**, a federated learning framework designed fo
 
 ## Usage
 
+[专家敏感度与步长消融（S1～S4、A1～A2、P1～P3、E1～E3）](README_sensitivity.md) 使用独立入口。运行 `python run_sensitivity.py --all --dry-run` 列出 12 条命令，移除 `--dry-run` 后依次训练。
+
 新增 [R5–R7 十组专家聚合实验](README_manifold.md)。`python run_manifold.py --all --dry-run` 列出命令，`python run_manifold.py --all` 依次运行。G1–G6 和 R1–R4 仍使用 `run_geometry.py`。
 
 在仓库根目录直接运行对应算法文件，算法名由入口脚本决定（配置里的 `alg` 会被覆盖）：
