@@ -2,6 +2,7 @@
 
 --history_mode fixed --beta 0/0.85/1.1 are H1/H2/H3. H4 uses
 --history_mode scale --beta 0.85. Fixed beta=1 reproduces ExpertCRAFT.
+Use --history_mode matched for H6 or random_null for H7.
 Adaptive beta=1+gain*EMA(cos(previous q, new-client mean)), clipped to
 [0,2]. Positive feedback increases retention. This is an experimental rule.
 history.csv reports unscaled norms; projection drift measures the change
@@ -15,6 +16,38 @@ from pathlib import Path
 
 import torch
 import base
+
+
+def matched_controls(U, pinv, c, q, original, seed, random_null):
+    """Match the norm on this trajectory. Fall back explicitly on degenerate groups."""
+    if q.norm() <= 1e-12:
+        return original, "no_history"
+    if not random_null:
+        if c.norm() <= 1e-12:
+            return original, "zero_current"
+        return c * (original.norm() / c.norm()), "matched"
+    generator = torch.Generator(device=U.device).manual_seed(seed)
+    r = torch.randn(c.shape, generator=generator, device=c.device, dtype=c.dtype)
+    raw = r
+    r = raw - pinv @ (U @ raw)
+    if r.norm() <= 1e-6 * (r.numel() ** .5):
+        return original, "empty_null"
+    candidate = c + r * (q.norm() / r.norm())
+    # pinv may discard small singular values in wide FP32 groups.
+    if (U @ (candidate - original)).norm() > 1e-5 or not torch.isclose(
+            candidate.norm(), original.norm(), rtol=1e-5, atol=1e-7):
+        # Keep even the row-space components discarded by the baseline pinv.
+        # A reduced QR basis also spans all rows when U is rank deficient.
+        basis = torch.linalg.qr(U.T, mode="reduced").Q
+        fixed = basis @ (basis.T @ original)
+        r = raw - basis @ (basis.T @ raw)
+        if r.norm() > 1e-6 * (r.numel() ** .5):
+            candidate = fixed + r * ((original - fixed).norm() / r.norm())
+            if (U @ (candidate - original)).norm() <= 1e-5 and torch.isclose(
+                    candidate.norm(), original.norm(), rtol=1e-5, atol=1e-7):
+                return candidate, "random_null_qr"
+        return original, "numerical_fallback"
+    return candidate, "random_null"
 
 
 class ExpertHistory(base.ExpertAggregator):
@@ -62,10 +95,12 @@ class ExpertHistory(base.ExpertAggregator):
         if mode == "adaptive":
             beta = min(2., max(0., 1. + self.cfg.history_gain * self.ema.get(key, 0.)))
         drift = residual = energy = coverage = None
+        status = "baseline"
         if n < 2:
             # Preserve the baseline's bypass. Only the global scale control
             # scales a single usable row.
             original = self._solve_layer_group_update(g, ctx.weights, ctx.previous_update)
+            status = "bypass"
             c = original
             q = torch.zeros_like(h)
             self.previous_q.pop(key, None)
@@ -80,6 +115,10 @@ class ExpertHistory(base.ExpertAggregator):
             original = h + pinv @ (rho - U @ h)
             if mode == "scale":
                 d = beta * original
+            elif mode in ("matched", "random_null"):
+                seed = self.cfg.seed + ctx.round_id * 1000000 + ctx.block_id * 10000
+                seed += 2 * ctx.expert_id + int(ctx.fc_name == "fc2")
+                d, status = matched_controls(U, pinv, c, q, original, seed, mode == "random_null")
             elif beta == 1.:
                 d = original
             else:
@@ -98,18 +137,21 @@ class ExpertHistory(base.ExpertAggregator):
                               history_norm=float(q.norm()), baseline_history_energy=energy,
                               coverage=coverage, projection_drift=drift, residual=residual,
                               norm=length))
+        if mode in ("matched", "random_null"):
+            self.rows[-1].update(beta=None, status=status, baseline_norm=float(original.norm()),
+                                 norm_error=float((d.norm() - original.norm()).abs()))
         return d
 
 
 def main():
     p = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    p.add_argument("--history_mode", choices=["fixed", "scale", "adaptive"], default="fixed")
+    p.add_argument("--history_mode", choices=["fixed", "scale", "adaptive", "matched", "random_null"], default="fixed")
     p.add_argument("--beta", type=float)
     p.add_argument("--history_decay", type=float, default=.9)
     p.add_argument("--history_gain", type=float, default=1.)
     args, sys.argv[1:] = p.parse_known_args()
-    if args.history_mode == "adaptive" and args.beta is not None:
-        p.error("adaptive computes beta; omit --beta")
+    if args.history_mode in ("adaptive", "matched", "random_null") and args.beta is not None:
+        p.error("omit --beta for this mode")
     if args.beta is None:
         args.beta = .85 if args.history_mode == "scale" else 1.
     if not (0 <= args.history_decay < 1 and all(math.isfinite(x) and x >= 0
