@@ -80,10 +80,12 @@ def metric_scale(moment, outputs, normalized=False):
 
 
 class ExpertGeometry(ExpertCRAFT):
+    supported_modes = MODES
+
     def __init__(self, cfg, model):
         super().__init__(cfg, model)
         self.mode = cfg.geometry_mode
-        if self.mode not in MODES:
+        if self.mode not in self.supported_modes:
             raise ValueError(self.mode)
         if self.expert_rho_mode != "sample_count" or getattr(cfg, "expert_diagnostics", False):
             raise ValueError("Use sample_count and disable expert_diagnostics")
