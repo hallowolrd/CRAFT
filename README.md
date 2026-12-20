@@ -39,10 +39,44 @@ python -u algorithms/expert_craft.py --cfg cfgs/cifar10_switch_vit_unified.yaml 
 
 ## 方法和结果核验
 
-`expert_manifold.py` 缓存缺席客户端最近一次有效的专家方向，使用最近 10 轮的历史。R5-B 按样本量加权，R5-C 再乘以 0.9 的历史轮龄次方，随后归一化。直接调用时指定 `--manifold_mode R5-C` 或 `--manifold_mode R5-B`。可调参数为 `--history_window`、`--memory_decay`（仅 R5-C）和 `--max_angle`（默认 0.1 弧度）。
+`expert_manifold.py` 缓存缺席客户端最近一次有效的专家方向，使用最近 10 轮的历史。R5-B 按样本量加权，R5-C 再乘以 0.9 的历史轮龄次方，随后归一化。直接调用时指定 `--manifold_mode R5-C` 或 `--manifold_mode R5-B`。可调参数为 `--history_window`、`--memory_decay`（R5-B 固定为 1）和 `--max_angle`（默认 0.1 弧度）。
 
-`manifold_ops.py` 在当前客户端更新的零空间内旋转历史分量。只有负冲突损失下降且投影和范数误差均不超过 1e-5 时才接受旋转，否则回退到 CRAFT。
+`manifold_ops.py` 在当前客户端更新的零空间内旋转历史分量。R5-B 和 R5-C 只有负冲突损失下降且投影和范数误差均不超过 1e-5 时才接受旋转，否则回退到 CRAFT。
 
 默认结果写入 `outputs/manifold_s77_T500/` 下各自的运行目录。对比 `results.csv` 前，先用 `config_used.yaml`、`summary.json` 和每轮客户端记录核对参数、初始化指纹、数据划分和采样顺序。
 
 `manifold.csv` 每轮每个专家参数组一行。检查 `status`、`rotation_angle`、`conflict_before`、`conflict_after`、`projection_drift` 和 `norm_error`。冲突指标衡量历史方向的一致性，实际准确率以测试结果为准。
+
+## manifold14 实验
+
+用已有 A5（R5-C，0.30 弧度，窗口 10，衰减 0.9）作参照。本批固定 200 个客户端、每轮 20 个、专家步长 0.1、共享步长 1.0。默认 seed 77、T=500，写入 `outputs/manifold14_s77_T500/`。不含 D5。
+
+| 编号 | 模式 | 最大角度或回放来源 | 窗口 | 衰减 |
+| --- | --- | --- | --- | --- |
+| A6、A7、A8、A9、A10 | R5-C | 0.35、0.40、0.45、0.50、0.60 | 10 | 0.9 |
+| L1、L2、L3、L4、L5 | R5-C | 0.30 | 1、2、3、5、20 | 0.9 |
+| D1 | R5-B | 0.30 | 10 | 1.0 |
+| D2 | 历史平均方向 | 0.30 | 10 | 0.9 |
+| D3 | 随机切向量 | A5 实际角度 | 10 | 0.9，仅诊断 |
+| D4 | 欧氏切线更新 | A5 实际角度 | 10 | 0.9 |
+
+以下命令分别用于预览、选跑和整批顺序执行。选跑和整批执行按需二选一，避免重复训练。`--all` 仍只运行原来的 R5-B 和 R5-C。
+
+```bash
+python run_manifold.py --suite manifold14 --dry-run
+python run_manifold.py A6 L1 D1 D2
+python run_manifold.py --suite manifold14 --angle-replay outputs/manifold12_s77_T500/A5/manifold.csv
+```
+
+D3、D4 默认读取上例中的 A5 日志，路径随 seed 和 T 调整。也可用 `--angle-replay` 指向已解压的文件。请核对原始 A5 的配置、数据划分和初始模型。预览只打印命令。正式启动包含回放的批次前检查 CSV 的模式、种子、角度范围和轮次与参数组的唯一完整覆盖。默认配置需要 501 × 24 条记录。直接调用 `expert_manifold.py` 时 D3、D4 需显式传入回放路径及 `--max_angle 0.30`。
+
+- D2 使用样本量和时间加权的历史平均方向，回溯要求加权平均内积增加并满足投影、范数约束。负冲突损失只用于观测。
+- D3 使用独立随机数生成器，按种子、轮次和参数组确定随机切向量。D3、D4 不按冲突损失重新筛选角度。
+- D4 沿负冲突的单位切向量直线移动，步长为历史分量范数乘以实际角度的正切。仅约束当前投影，允许历史分量范数乘以角度的正割。该对照检验固定范数的影响。
+- 回放匹配的是角度。模型轨迹分化后，两组的切向量和历史半径可能不同。若目标角度无法实现则保留 CRAFT 更新，并以 `replay_miss` 标记。
+
+## 动态缓存和统计口径
+
+每个专家 FC 参数组仅保存各客户端最近一次有效方向。当前轮为 t 时先释放年龄超过窗口 W 的方向，再写入本轮非零方向。零更新不刷新时间。年龄等于 W 的历史仍有效，计算时排除当前客户端，按客户端 ID 升序读取。CPU FP16 行独立存储，缓存占用随有效记录数变化，释放张量后进程 RSS 可能不会立即下降。
+
+`manifold.csv` 中 `cache_entries`、`cache_bytes` 和 `expired_entries` 分别统计每组本轮写入后的在存行数、方向张量字节数和本轮过期行数。按轮求和可得全模型缓存统计。`cached` 表示参与历史计算的缺席客户端数。`requested_angle` 记录角度上限或回放目标，`rotation_angle` 是实际角度。`backtracking_steps` 为角度减半次数，不适用时留空。`aggregation_time_s` 为整轮服务器聚合秒数（CUDA 同步，含共享参数聚合，不含 CSV 写入），同轮各行重复，只取一次。
