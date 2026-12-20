@@ -18,7 +18,7 @@ sys.path[:0] = [str(ROOT / "algorithms"), str(ROOT)]
 import base
 from expert_craft import ExpertCRAFT
 from expert_manifold import ExpertManifold, MODES, DirectionBank, read_schedule
-from manifold_ops import (Sphere, independent_step, mean_alignment_step,
+from manifold_ops import (GEOMETRY, geometry_step, Sphere, independent_step, mean_alignment_step,
                           random_sphere_step, euclidean_step)
 import run_manifold
 
@@ -149,9 +149,42 @@ class ManifoldTest(unittest.TestCase):
                               int(opts["--history_window"]), float(opts["--memory_decay"])),
                              run_manifold.PRESETS[run])
 
+    def test_geometry_constraints(self):
+        s = self.sphere
+        u = F.normalize(-s.d + torch.eye(10, dtype=torch.double)[5], dim=0)[None]
+        for mode in GEOMETRY:
+            d, a, status, before, after = geometry_step(s, u, u.new_ones(1), .35, mode)
+            self.assertEqual(status, "ok")
+            self.assertLess(after, before)
+            delta = d - s.d
+            drift, relative = s.errors(d)
+            self.assertEqual(drift > 1e-5, mode == "M1")
+            self.assertEqual(relative < 1e-5, mode == "M4")
+            if mode != "M4":
+                self.assertAlmostEqual(float(delta.norm()), 2*s.radius*math.sin(a/2))
+            if mode == "M3":
+                self.assertAlmostEqual(float(delta @ s.q), 0.)
+            unchanged = geometry_step(s, -u, u.new_ones(1), .35, mode)
+            self.assertTrue(torch.equal(unchanged[0], s.d))
+
+    def test_suite11(self):
+        with patch.object(sys, "argv", ["run_manifold.py", "--suite", "manifold11"]), \
+                patch.object(run_manifold.subprocess, "run") as launch:
+            run_manifold.main()
+        self.assertEqual(launch.call_count, 11)
+        for call, run in zip(launch.call_args_list, run_manifold.PRESETS11, strict=True):
+            cmd = call.args[0]
+            opts = dict(zip(cmd[3::2], cmd[4::2], strict=True))
+            self.assertEqual(opts["--run_name"], run)
+            self.assertEqual(opts["--output_dir"], "outputs/manifold11_s77_T500")
+            self.assertNotIn("--angle_replay", opts)
+            self.assertEqual((opts["--manifold_mode"], float(opts["--max_angle"]),
+                              int(opts["--history_window"]), float(opts["--memory_decay"])),
+                             run_manifold.PRESETS11[run])
+
     def test_all_modes_multiround(self):
         self.assertEqual(MODES, run_manifold.MODES)
-        self.assertEqual(MODES, ("R5-B", "R5-C", "D2", "D3", "D4"))
+        self.assertEqual(MODES, ("R5-B", "R5-C", "D2", "D3", "D4") + GEOMETRY)
         with tempfile.TemporaryDirectory() as tmp:
             for mode in MODES:
                 with self.subTest(mode=mode):
@@ -190,8 +223,8 @@ class ManifoldTest(unittest.TestCase):
                             if ".experts." not in key:
                                 self.assertTrue(torch.equal(value, expected[key]))
                         self.assertEqual(len(alg.rows), 8)
-                        self.assertTrue(all(row["projection_drift"] < 1e-5 and
-                                            (mode == "D4" or row["norm_error"] < 1e-5) for row in alg.rows))
+                        self.assertTrue(all((mode == "M1" or row["projection_drift"] < 1e-5) and
+                                            (mode in ("D4", "M1", "M2", "M3") or row["norm_error"] < 1e-5) for row in alg.rows))
                         if t == 0:
                             self.assertTrue(all(r["rotation_angle"] == 0 for r in alg.rows))
                         if t == 2:

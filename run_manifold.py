@@ -1,4 +1,4 @@
-"""Print or sequentially run legacy R5 defaults or the manifold14 sweep."""
+"""Print or sequentially run legacy R5 defaults or the manifold14 and manifold11 sweeps."""
 import argparse
 from pathlib import Path
 import shlex
@@ -15,15 +15,27 @@ PRESETS = {
     "D1": ("R5-B", .30, 10, 1.),
     **{mode: (mode, .30, 10, .9) for mode in ("D2", "D3", "D4")},
 }
-MODES = DEFAULTS + ("D2", "D3", "D4")
+PRESETS11 = {
+    "S1": ("R5-B", .35, 1, 1.),
+    "S2": ("R5-B", .35, 2, 1.),
+    "S3": ("R5-B", .35, 3, 1.),
+    "S4": ("R5-C", .35, 3, .9),
+    "S5": ("R5-B", .35, 5, 1.),
+    "S6": ("R5-B", .45, 3, 1.),
+    "S7": ("R5-B", .35, 10, 1.),
+    **{mode: (mode, .35, 10, .9) for mode in ("M1", "M2", "M3", "M4")},
+}
+SUITES = {"manifold14": PRESETS, "manifold11": PRESETS11}
+ALL_RUNS = {**PRESETS, **PRESETS11}
+MODES = DEFAULTS + ("D2", "D3", "D4", "M1", "M2", "M3", "M4")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("runs", nargs="*", help=", ".join((*DEFAULTS, *PRESETS)))
+    parser.add_argument("runs", nargs="*", help=", ".join((*DEFAULTS, *ALL_RUNS)))
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--all", action="store_true", help="Run both original R5 defaults")
-    group.add_argument("--suite", choices=["manifold14"])
+    group.add_argument("--suite", choices=tuple(SUITES))
     parser.add_argument("--angle-replay", type=Path, help="A5 manifold.csv for D3/D4")
     parser.add_argument("--dry-run", action="store_true", help="Print commands only")
     parser.add_argument("--seed", type=int, default=77)
@@ -31,9 +43,9 @@ def main():
     parser.add_argument("--output-dir")
     args = parser.parse_args()
     if args.runs and (args.all or args.suite):
-        parser.error("Choose explicit IDs, --all or --suite manifold14")
-    runs = list(dict.fromkeys(args.runs or (PRESETS if args.suite else DEFAULTS)))
-    unknown = set(runs).difference(DEFAULTS, PRESETS)
+        parser.error("Choose explicit IDs, --all or a single --suite")
+    runs = list(dict.fromkeys(args.runs or SUITES.get(args.suite, DEFAULTS)))
+    unknown = set(runs).difference(DEFAULTS, ALL_RUNS)
     if unknown:
         parser.error(f"Unknown runs: {sorted(unknown)}")
     needs_replay = bool({"D3", "D4"}.intersection(runs))
@@ -52,8 +64,8 @@ def main():
                 for b in (1, 3, 5) for e in range(4) for fc in (1, 2)]
         read_schedule(replay, keys, args.T + 1, args.seed, .30)
     for run in runs:
-        mode, cap, window, decay = PRESETS.get(run, (run, .1, 10, 1. if run == "R5-B" else .9))
-        prefix = "manifold14" if run in PRESETS else "manifold"
+        mode, cap, window, decay = ALL_RUNS.get(run, (run, .1, 10, 1. if run == "R5-B" else .9))
+        prefix = next((name for name, spec in SUITES.items() if run in spec), "manifold")
         output = args.output_dir or f"outputs/{prefix}_s{args.seed}_T{args.T}"
         cmd = [sys.executable, "-u", "algorithms/expert_manifold.py",
                "--manifold_mode", mode, "--run_name", run.replace("-", "_"),

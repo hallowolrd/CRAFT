@@ -14,10 +14,10 @@ import torch.nn.functional as F
 
 import base
 from expert_craft import ExpertCRAFT
-from manifold_ops import (EPS, Sphere, euclidean_step, independent_step,
+from manifold_ops import (EPS, GEOMETRY, geometry_step, Sphere, euclidean_step, independent_step,
                           mean_alignment_step, random_sphere_step)
 
-MODES = ("R5-B", "R5-C", "D2", "D3", "D4")
+MODES = ("R5-B", "R5-C", "D2", "D3", "D4") + GEOMETRY
 REPLAY = ("D3", "D4")
 
 
@@ -142,6 +142,20 @@ class ExpertManifold(ExpertCRAFT):
             if sphere.radius > EPS:
                 row["history_retained_cosine"] = float(F.cosine_similarity(
                     sphere.q, sphere.q + (d - sphere.d), dim=0).clamp(-1, 1))
+        row["correction_norm"] = float((d - sphere.d).norm()) if sphere else 0.
+        if self.mode in GEOMETRY:
+            # M1 can change the row-space component too. Measure the angle of
+            # the actual null component, not the entire displaced vector.
+            row["rotation_angle"] = 0.
+            if sphere is not None and sphere.radius > EPS and row["status"] == "ok":
+                delta = d - sphere.d
+                q_new = sphere.q + (sphere.null(delta) if self.mode == "M1" else delta)
+                if float(q_new.norm()) > EPS:
+                    cosine = F.cosine_similarity(sphere.q, q_new, dim=0, eps=EPS)
+                    row["history_retained_cosine"] = float(cosine.clamp(-1, 1))
+                    row["rotation_angle"] = math.acos(row["history_retained_cosine"])
+                else:
+                    row["history_retained_cosine"] = row["rotation_angle"] = None
         self.rows.append(row)
         return d
 
@@ -159,6 +173,7 @@ class ExpertManifold(ExpertCRAFT):
         sphere, d, row = self._start(key, ctx.client_updates, ctx.weights, ctx.client_ids)
         requested = self.schedule[self.round_id, key] if self.schedule is not None else self.cap
         row["requested_angle"] = requested
+        row["accepted_budget_angle"] = None
         if row["status"] == "ok":
             bank = self.banks[key]
             ids, weights, age = self._absent(bank.last, ctx.client_ids, d)
@@ -182,8 +197,13 @@ class ExpertManifold(ExpertCRAFT):
             elif history is None:
                 row["status"] = "no_cache"
             else:
-                step = mean_alignment_step if self.mode == "D2" else independent_step
-                d, angle, status, before, after = step(sphere, history, weights, self.cap)
+                if self.mode in GEOMETRY:
+                    d, angle, status, before, after = geometry_step(
+                        sphere, history, weights, self.cap, self.mode)
+                else:
+                    step = mean_alignment_step if self.mode == "D2" else independent_step
+                    d, angle, status, before, after = step(sphere, history, weights, self.cap)
+                row["accepted_budget_angle"] = angle
                 row.update(status=status, rotation_angle=angle,
                            conflict_before=before, conflict_after=after)
                 if angle > 0:

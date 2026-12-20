@@ -80,3 +80,24 @@ D3、D4 默认读取上例中的 A5 日志，路径随 seed 和 T 调整。也�
 每个专家 FC 参数组仅保存各客户端最近一次有效方向。当前轮为 t 时先释放年龄超过窗口 W 的方向，再写入本轮非零方向。零更新不刷新时间。年龄等于 W 的历史仍有效，计算时排除当前客户端，按客户端 ID 升序读取。CPU FP16 行独立存储，缓存占用随有效记录数变化，释放张量后进程 RSS 可能不会立即下降。
 
 `manifold.csv` 中 `cache_entries`、`cache_bytes` 和 `expired_entries` 分别统计每组本轮写入后的在存行数、方向张量字节数和本轮过期行数。按轮求和可得全模型缓存统计。`cached` 表示参与历史计算的缺席客户端数。`requested_angle` 记录角度上限或回放目标，`rotation_angle` 是实际角度。`backtracking_steps` 为角度减半次数，不适用时留空。`aggregation_time_s` 为整轮服务器聚合秒数（CUDA 同步，含共享参数聚合，不含 CSV 写入），同轮各行重复，只取一次。
+
+## manifold11 实验
+
+```bash
+python run_manifold.py --suite manifold11 --dry-run
+python run_manifold.py S3 S4 M2 M3
+python run_manifold.py --suite manifold11
+```
+
+依次为预览、选跑和整批顺序执行。后两条按需选择，避免重复训练。默认 200 抽 20，T=500，seed=77，输出到 `outputs/manifold11_s77_T500/`。本批无需角度回放。原 `--all` 和 `--suite manifold14` 保持原有范围。
+
+| 编号 | 模式 | 最大角度 | 窗口 | 衰减 |
+|---|---|---:|---:|---:|
+| S1、S2、S3、S5、S7 | R5-B | 0.35 | 1、2、3、5、10 | 1.0 |
+| S4 | R5-C | 0.35 | 3 | 0.9 |
+| S6 | R5-B | 0.45 | 3 | 1.0 |
+| M1～M4 | 各自同名 | 0.35 | 10 | 0.9 |
+
+M5 复用 A6。M1 直接沿历史负冲突下降方向移动，M2 先投影到当前客户端零空间，M3 沿球面切向量直线移动，M4 在 M2 后把历史分量归一化至原长度。M1 允许投影和范数改变，M2、M3 只约束投影，M4 同时约束二者。四组均要求负冲突严格下降，未接受则回退。与已有实现一样，当历史半径为零或有效更新不足两个时跳过修正。
+
+候选角度 a 从上限开始最多减半 5 次，对应候选位移 2‖q‖sin(a/2)。M4 归一化后位移可能变化。各组独立回溯，实际修正距离未必相同。M1～M4 的 `requested_angle` 和 `accepted_budget_angle` 表示初始和接受的预算角度，`rotation_angle` 表示零空间历史分量实际夹角（分量消失时留空），`correction_norm` 为相对 CRAFT 的实际位移长度。统计满预算比例时请使用预算角度。

@@ -121,3 +121,46 @@ def euclidean_step(sphere, history, weights, angle):
     if not torch.isfinite(proposal).all() or not sphere.errors(proposal)[0] <= TOL:
         return sphere.d, 0., "invalid_projection"
     return proposal, angle, "ok"
+
+
+GEOMETRY = ("M1", "M2", "M3", "M4")
+
+
+def geometry_step(sphere, history, weights, cap, mode):
+    """Match the A6 chord budget, then apply only the selected constraints.
+
+    The returned angle is the accepted *budget*, not a measured rotation.
+    """
+    if mode not in GEOMETRY:
+        raise ValueError(mode)
+    scores = history @ sphere.d
+    before = float(weights @ scores.clamp_max(0).square())
+    v = (weights * (-scores).clamp_min(0)) @ history
+    if mode == "M3":
+        v = sphere.tangent(v)
+    elif mode != "M1":
+        v = sphere.null(v)
+    length = float(v.norm())
+    if length <= EPS or sphere.radius <= EPS:
+        return sphere.d, 0., "zero_direction", before, before
+    unit = v / length
+    for k in range(6):
+        budget = cap / 2**k
+        delta = (2 * sphere.radius * math.sin(budget / 2)) * unit
+        if mode == "M4":
+            raw = sphere.q + delta
+            size = float(raw.norm())
+            if size <= EPS:
+                continue
+            delta = raw * (sphere.radius / size) - sphere.q
+        proposal = sphere.d + delta
+        if not torch.isfinite(proposal).all():
+            continue
+        if mode != "M1":
+            drift, relative = sphere.errors(proposal)
+            if drift > TOL or (mode == "M4" and relative > TOL):
+                continue
+        after = float(weights @ (history @ proposal).clamp_max(0).square())
+        if after < before:
+            return proposal, budget, "ok", before, after
+    return sphere.d, 0., "no_descent", before, before
