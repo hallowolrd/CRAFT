@@ -20,8 +20,7 @@ from expert_manifold import ExpertManifold, DirectionBank, Sphere, independent_s
 
 
 def config(mode):
-    cfg = base.load_cfg(argparse.Namespace(
-        cfg=str(ROOT / "cfgs/cifar10_switch_vit_unified.yaml")), "expert_manifold")
+    cfg = base.load_cfg(argparse.Namespace(shared_server_lr=1.0), "expert_manifold")
     cfg.update(dict(m=6, T=3, input_size=8, dim=12, depth=2, moe_layers=[1], num_heads=3,
                     num_classes=10, device="cpu", sample_weights=[.1,.1,.1,.2,.2,.3],
                     manifold_mode=mode))

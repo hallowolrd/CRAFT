@@ -17,9 +17,8 @@ from expert_fedavg import ExpertFedAvg
 from expert_joint_craft import ExpertJointCRAFT
 
 
-def config(name, override=None):
-    args = argparse.Namespace(cfg=str(ROOT / "cfgs/cifar10_switch_vit_unified.yaml"),
-                              shared_server_lr=override)
+def config(name, override=1.0):
+    args = argparse.Namespace(shared_server_lr=override)
     return base.load_cfg(args, algorithm_name=name)
 
 
