@@ -16,7 +16,7 @@ cd CRAFT
 使用 Python 3.10 或更高版本。先安装与本机 CUDA 环境匹配的 PyTorch 和 torchvision，再安装其余依赖并检查 GPU 是否可用。
 
 ```bash
-python -m pip install numpy Pillow pytz omegaconf pytest tokenizers==0.22.2
+python -m pip install numpy Pillow pytz omegaconf pytest tokenizers==0.22.2 pyarrow
 python -c "import torch, torchvision; print('CUDA available:', torch.cuda.is_available())"
 ```
 
@@ -45,11 +45,12 @@ python -u algorithms/expert_manifold.py --dataset sst5 --shared_server_lr 1.0 --
 | CIFAR-10 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | CIFAR-100 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | AG News | switch_transformer | 120,000 / 7,600 | 128 | 200 / 20 | 20 | AdamW / 0.0003 |
-| SST-2 | switch_transformer | 6,920 / 1,821 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
-| SST-5 | switch_transformer | 8,544 / 2,210 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
+| SST-2 | switch_transformer | 67,349 / 872 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
+| SST-5 | switch_transformer | 9,645 / 2,210 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
 
 - 仅划分训练集，服务器按原有流程每轮评估测试集。CIFAR-100 使用 100 个细分类别。
-- [AG News](https://github.com/mhjabreel/CharCnn_Keras/tree/master/data/ag_news_csv) 将新闻标题和描述用空格拼接。两个 SST 任务使用 [Stanford 完整句子划分的文本镜像](https://github.com/harvardnlp/sent-conv-torch/tree/master/data)。SST-2 从 SST-5 中去除中性句，合并负面和正面类别。SST-2 和 SST-5 各留出 872 和 1,101 条验证样本，不参与训练或测试。这里的 SST-2 与 GLUE 版不同。
+- [AG News](https://github.com/mhjabreel/CharCnn_Keras/tree/master/data/ag_news_csv) 将新闻标题和描述用空格拼接。SST-5 使用 [Stanford 完整句子划分的文本镜像](https://github.com/harvardnlp/sent-conv-torch/tree/master/data)，先将 8,544 条 train 和 1,101 条 dev 合并，再将全部 9,645 条样本划分给客户端。服务器仅使用原始 test 的 2,210 条样本评估。
+- `sst2` 使用 [GLUE SST-2](https://huggingface.co/datasets/nyu-mll/glue/tree/main/sst2)，需要 pyarrow。全部 67,349 条 train 样本分配给客户端，不另划验证集。服务器使用 872 条 validation 样本评估，不下载隐藏标签的 test。日志中的测试准确率对应 GLUE SST-2 dev accuracy。建议报告预先指定轮次的结果，避免按评估集最高分选轮次。
 - 使用 [bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) 的 WordPiece 分词器，模型参数随机初始化。最大长度含 CLS 与 SEP，超长文本保留 SEP。批内动态补齐，注意力屏蔽补齐键，路由和专家统计跳过补齐位置。用 CLS 表示分类。
 - 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载需要访问 GitHub 原始文件和 Hugging Face。仅训练图像时可省略 tokenizers 依赖。
 - 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。

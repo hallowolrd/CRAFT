@@ -106,8 +106,8 @@ DATASETS = {
     "cifar10": (10, 50000, 10000),
     "cifar100": (100, 50000, 10000),
     "agnews": (4, 120000, 7600),
-    "sst2": (2, 6920, 1821),
-    "sst5": (5, 8544, 2210),
+    "sst2": (2, 67349, 872),
+    "sst5": (5, 9645, 2210),
 }
 TEXT_LENGTHS = {"agnews": 128, "sst2": 64, "sst5": 64}
 SUPPORTED_PROTOCOLS = {f"{name}_official" for name in DATASETS}
@@ -758,12 +758,8 @@ def init_dataset(cfg, min_total_samples_per_client=None):
     root = _dataset_root(cfg)
     minimum = cfg.min_samples if min_total_samples_per_client is None else min_total_samples_per_client
     if cfg.dataset in TEXT_LENGTHS:
-        train, test, dev = _load_text(cfg, Path(root) / "text")
-        data = _partition_train(cfg, train, test, minimum)
-        if dev is not None:
-            data["validation"] = dev
-            cfg.data_validation = len(dev)
-        return data
+        train, test = _load_text(cfg, Path(root) / "text")
+        return _partition_train(cfg, train, test, minimum)
 
     if cfg.dataset == "cifar10":
         source = datasets.CIFAR10
@@ -789,7 +785,10 @@ def init_dataset(cfg, min_total_samples_per_client=None):
 # Fixed source digests keep all runs on the same splits and WordPiece vocabulary.
 _AG = "https://raw.githubusercontent.com/mhjabreel/CharCnn_Keras/master/data/ag_news_csv/"
 _SST = "https://raw.githubusercontent.com/harvardnlp/sent-conv-torch/master/data/"
+_GLUE_SST2 = "https://huggingface.co/datasets/nyu-mll/glue/resolve/main/sst2/"
 _TEXT_FILES = {
+    "train-00000-of-00001.parquet": (_GLUE_SST2, "66a253e67968acfabcbe49dbe9da964b42ac1c851c40ab760e8c8942efdb3229"),
+    "validation-00000-of-00001.parquet": (_GLUE_SST2, "a1371f3b3a7b0bcefa8388799a9359dc3ce76c349cc0079507a7991364fd2a9b"),
     "tokenizer.json": ("https://huggingface.co/google-bert/bert-base-uncased/resolve/main/",
                        "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98"),
     "train.csv": (_AG, "76a0a2d2f92b286371fe4d4044640910a04a803fdd2538e0f3f29a5c6f6b672e"),
@@ -815,15 +814,23 @@ def _text_examples(stream, name):
     if name == "agnews":
         for label, title, description in csv.reader(stream):
             yield title + " " + description, int(label) - 1
-    else:
+    elif name == "sst5":
         for line in stream:
             label, sentence = line.strip().split(" ", 1)
-            label = int(label)
-            if name == "sst2":
-                if label == 2:
-                    continue
-                label = int(label > 2)
-            yield sentence, label
+            yield sentence, int(label)
+    else:
+        raise ValueError(f"Unsupported text file format for {name}")
+
+
+def _glue_sst2_examples(root, split):
+    import pyarrow.parquet as pq
+
+    path = _text_file(root, f"{split}-00000-of-00001.parquet")
+    table = pq.read_table(path, columns=["sentence", "label"])
+    for sentence, label in zip(table["sentence"].to_pylist(), table["label"].to_pylist()):
+        if label not in (0, 1):
+            raise ValueError(f"Invalid GLUE SST-2 label in {split}: {label}")
+        yield sentence, label
 
 
 class TextDataset(Dataset):
@@ -863,16 +870,32 @@ def _load_text(cfg, root):
     if tokenizer.token_to_id("[PAD]") != 0 or tokenizer.get_vocab_size() != cfg.vocab_size:
         raise ValueError("Expected the bert-base-uncased vocabulary with PAD=0")
     cfg.tokenizer = "google-bert/bert-base-uncased"
-    cfg.length_stats = {}
 
-    def load(split):
+    if cfg.dataset == "sst2":
+        cfg.dataset_source = "nyu-mll/glue/sst2"
+        cfg.server_eval_split = "validation"
+        train = TextDataset(_glue_sst2_examples(root, "train"), tokenizer, cfg.max_length)
+        evaluation = TextDataset(_glue_sst2_examples(root, "validation"), tokenizer, cfg.max_length)
+        cfg.length_stats = {"train": train.stats, "validation": evaluation.stats}
+        return train, evaluation
+
+    def examples(split):
         filename = f"{split}.csv" if cfg.dataset == "agnews" else f"stsa.fine.{split}"
         with _text_file(root, filename).open(encoding="utf-8", newline="") as stream:
-            data = TextDataset(_text_examples(stream, cfg.dataset), tokenizer, cfg.max_length)
-        cfg.length_stats[split] = data.stats
-        return data
+            yield from _text_examples(stream, cfg.dataset)
 
-    return load("train"), load("test"), None if cfg.dataset == "agnews" else load("dev")
+    def training_examples():
+        yield from examples("train")
+        if cfg.dataset == "sst5":
+            yield from examples("dev")
+
+    if cfg.dataset == "sst5":
+        cfg.train_splits = ["train", "dev"]
+        cfg.server_eval_split = "test"
+    train = TextDataset(training_examples(), tokenizer, cfg.max_length)
+    test = TextDataset(examples("test"), tokenizer, cfg.max_length)
+    cfg.length_stats = {"train": train.stats, "test": test.stats}
+    return train, test
 
 
 class DatasetSplit(Dataset):

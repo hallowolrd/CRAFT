@@ -48,7 +48,6 @@ def test_override_and_mismatch():
 
 def test_text_parsing_and_truncation():
     lines = "0 terrible\n1 bad\n2 neutral\n3 good\n4 amazing\n"
-    assert [y for _, y in base._text_examples(io.StringIO(lines), "sst2")] == [0, 0, 1, 1]
     assert [y for _, y in base._text_examples(io.StringIO(lines), "sst5")] == list(range(5))
     assert list(base._text_examples(io.StringIO('4,"one,two",three'), "agnews")) == [
         ("one,two three", 3)]
@@ -113,3 +112,42 @@ def test_cifar100_pipeline(monkeypatch):
     assert sorted(np.concatenate(idx)) == list(range(200))
     image, label = ds["server_test"][99]
     assert label == 99 and base.build_switch_vit(cfg)(image[None]).shape == (1, 100)
+
+
+def mock_text_files(monkeypatch, cfg):
+    import tokenizers
+
+    tok = SimpleNamespace(no_padding=lambda: None, no_truncation=lambda: None,
+                          token_to_id=lambda token: 0, get_vocab_size=lambda: cfg.vocab_size,
+                          encode_batch=lambda texts: [SimpleNamespace(ids=[101, 102]) for _ in texts])
+    monkeypatch.setattr(tokenizers, "Tokenizer", SimpleNamespace(from_file=lambda path: tok))
+    monkeypatch.setattr(base, "_text_file", lambda root, name: root / name)
+
+
+def test_sst5_uses_dev_for_training_only(monkeypatch, tmp_path):
+    cfg = settings("sst5")
+    assert base.DATASETS["sst5"] == (5, 9645, 2210)
+    mock_text_files(monkeypatch, cfg)
+    for split, labels in [("train", [0, 1]), ("dev", [2]), ("test", [3, 4])]:
+        (tmp_path / f"stsa.fine.{split}").write_text(
+            "".join(f"{label} text\n" for label in labels), encoding="utf-8")
+    train, evaluation = base._load_text(cfg, tmp_path)
+    assert train.labels.tolist() == [0, 1, 2]
+    assert evaluation.labels.tolist() == [3, 4]
+    assert cfg.server_eval_split == "test"
+
+
+def test_glue_sst2_splits(monkeypatch, tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    cfg = settings("sst2")
+    assert base.DATASETS["sst2"] == (2, 67349, 872)
+    mock_text_files(monkeypatch, cfg)
+    for split, labels in [("train", [0, 1, 0]), ("validation", [1, 1])]:
+        pq.write_table(pa.table({"sentence": ["text"] * len(labels), "label": labels}),
+                       tmp_path / f"{split}-00000-of-00001.parquet")
+    train, evaluation = base._load_text(cfg, tmp_path)
+    assert train.labels.tolist() == [0, 1, 0]
+    assert evaluation.labels.tolist() == [1, 1]
+    assert cfg.server_eval_split == "validation"
