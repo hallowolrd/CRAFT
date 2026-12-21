@@ -92,20 +92,22 @@ def test_readme_training_commands(monkeypatch):
     import shlex
 
     monkeypatch.chdir(ROOT)
-    runs = {}
-    monkeypatch.setattr(base, "run_experiment", lambda cfg, builder: runs.update({cfg.alg: cfg}))
+    runs = []
+    monkeypatch.setattr(base, "run_experiment", lambda cfg, builder: runs.append(cfg))
     for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines():
         if line.startswith("python -u algorithms/"):
             argv = shlex.split(line)[2:]
             monkeypatch.setattr(sys, "argv", argv)
             importlib.import_module(Path(argv[0]).stem).main()
-    assert set(runs) == {"expert_manifold", "expert_craft", "expert_fedavg", "expert_joint_craft"}
-    for cfg in runs.values():
+    assert {cfg.alg for cfg in runs} == {"expert_manifold", "expert_craft", "expert_fedavg", "expert_joint_craft"}
+    assert {cfg.dataset for cfg in runs} == set(base.DATASETS)
+    for cfg in runs:
         assert cfg.dim == 128
-        assert (cfg.m, cfg.frac, cfg.seed, cfg.T) == (200, 20, 77, 500)
+        assert (cfg.seed, cfg.T) == (77, 500)
+        assert (cfg.m, cfg.frac) == ((100, 10) if cfg.dataset.startswith("sst") else (200, 20))
         assert (cfg.server_lr, cfg.shared_server_lr, cfg.shared_step_policy) == (0.1, 1., "unified")
         assert cfg.expert_rho_mode == "sample_count"
-    cfg = runs["expert_manifold"]
+    cfg = next(c for c in runs if c.alg == "expert_manifold")
     assert (cfg.manifold_mode, cfg.history_window, cfg.memory_decay, cfg.max_angle) == (
         "R5-C", 10, .9, .35)
 

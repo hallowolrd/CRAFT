@@ -1,8 +1,8 @@
 # HERA 项目启动指南
 
-在 `manifold` 分支运行 CIFAR-10 联邦学习实验。主方法是 HERA（A6 / R5-C）。所有训练命令均在仓库根目录执行，无需额外的 YAML 配置文件。
+在 `manifold` 分支运行图像和文本分类联邦实验。主方法是 HERA（A6 / R5-C）。所有训练命令均在仓库根目录执行，无需额外的 YAML 配置文件。
 
-Switch ViT 默认隐藏维度为 128，FFN 隐藏维度为 512。复现原有实验时，将下方命令中的 `--dim 128` 换成 `--dim 256`，并用不同的 `--run_name` 区分结果，例如 `A6_d256`。同一组算法对比请保持维度一致，运行后可在 `config_used.yaml` 中核对 `dim`。
+Switch ViT 和 Switch Transformer 的默认隐藏维度为 128，FFN 隐藏维度为 512。复现原有实验时，指定 `--dim 256`，并用不同的 `--run_name` 区分结果，例如 `A6_d256`。同一组算法对比请保持维度一致，运行后可在 `config_used.yaml` 中核对 `dim`。
 
 ## 1. 准备环境
 
@@ -16,34 +16,55 @@ cd CRAFT
 使用 Python 3.10 或更高版本。先安装与本机 CUDA 环境匹配的 PyTorch 和 torchvision，再安装其余依赖并检查 GPU 是否可用。
 
 ```bash
-python -m pip install numpy Pillow pytz omegaconf pytest
+python -m pip install numpy Pillow pytz omegaconf pytest tokenizers==0.22.2
 python -c "import torch, torchvision; print('CUDA available:', torch.cuda.is_available())"
 ```
 
-训练默认使用 CUDA。首次运行会自动下载 CIFAR-10 到 `dataset/`，已有完整数据时会复用本地缓存。可先运行 CPU 测试检查环境和启动参数，无需下载数据。
+训练默认使用 CUDA。首次运行会自动下载所选数据集到 `dataset/`，已有完整数据时会复用本地缓存。可先运行 CPU 测试检查环境和启动参数，无需下载数据。
 
 ```bash
 python -m pytest -q tests
 ```
 
-## 2. 启动主方法 HERA（A6）
+## 2. 启动 HERA（A6）
 
-复制下面一条命令即可按常用配置训练。首次运行的结果保存在 `outputs/A6/`。
+从下面选择一条命令。只需指定数据集，程序会选择模型、客户端数量、优化器和学习率。命令中的 `--shared_server_lr 1.0` 保证共享步长统一。省略 `--dataset` 时仍运行 CIFAR-10。
 
 ```bash
-python -u algorithms/expert_manifold.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --history_window 10 --memory_decay 0.9 --max_angle 0.35 --run_name A6
+python -u algorithms/expert_manifold.py --dataset cifar10 --shared_server_lr 1.0 --run_name A6
+python -u algorithms/expert_manifold.py --dataset cifar100 --shared_server_lr 1.0 --run_name A6_cifar100
+python -u algorithms/expert_manifold.py --dataset agnews --shared_server_lr 1.0 --run_name A6_agnews
+python -u algorithms/expert_manifold.py --dataset sst2 --shared_server_lr 1.0 --run_name A6_sst2
+python -u algorithms/expert_manifold.py --dataset sst5 --shared_server_lr 1.0 --run_name A6_sst5
 ```
+
+### 数据集默认配置
+
+| 数据集 | 模型 | 训练 / 测试 | 最大 Token 数 | 客户端 / 每轮 | 每人最少样本 | 本地优化器 / 初始学习率 |
+| --- | --- | --- | ---: | --- | ---: | --- |
+| CIFAR-10 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
+| CIFAR-100 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
+| AG News | switch_transformer | 120,000 / 7,600 | 128 | 200 / 20 | 20 | AdamW / 0.0003 |
+| SST-2 | switch_transformer | 6,920 / 1,821 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
+| SST-5 | switch_transformer | 8,544 / 2,210 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
+
+- 仅划分训练集，服务器按原有流程每轮评估测试集。CIFAR-100 使用 100 个细分类别。
+- [AG News](https://github.com/mhjabreel/CharCnn_Keras/tree/master/data/ag_news_csv) 将新闻标题和描述用空格拼接。两个 SST 任务使用 [Stanford 完整句子划分的文本镜像](https://github.com/harvardnlp/sent-conv-torch/tree/master/data)。SST-2 从 SST-5 中去除中性句，合并负面和正面类别。SST-2 和 SST-5 各留出 872 和 1,101 条验证样本，不参与训练或测试。这里的 SST-2 与 GLUE 版不同。
+- 使用 [bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) 的 WordPiece 分词器，模型参数随机初始化。最大长度含 CLS 与 SEP，超长文本保留 SEP。批内动态补齐，注意力屏蔽补齐键，路由和专家统计跳过补齐位置。用 CLS 表示分类。
+- 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载需要访问 GitHub 原始文件和 Hugging Face。仅训练图像时可省略 tokenizers 依赖。
+- 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
+- `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
 
 ## 3. 启动对比实验
 
-每条命令独立启动一次训练。请保留 `--shared_server_lr 1.0`，该参数会启用统一的共享步长，确保四种算法对路由器和其他共享参数采用相同的按样本量加权的 FedAvg 更新。
+以下为 CIFAR-10 示例。其他数据集直接替换 `--dataset` 和 `--run_name`，保留相同的聚合步长。请保留 `--shared_server_lr 1.0`，该参数会启用统一的共享步长，确保四种算法对路由器和其他共享参数采用相同的按样本量加权的 FedAvg 更新。
 
 ### ExpertCRAFT（B0）
 
 每个专家的 FC1 和 FC2 分别执行 CRAFT 聚合。
 
 ```bash
-python -u algorithms/expert_craft.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name B0
+python -u algorithms/expert_craft.py --dataset cifar10 --dim 128 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name B0
 ```
 
 ### ExpertFedAvg
@@ -51,7 +72,7 @@ python -u algorithms/expert_craft.py --dim 128 --m 200 --frac 20 --T 500 --seed 
 按客户端样本量加权平均专家更新。下面的对照实验使用专家步长 0.1，若要运行全步长 FedAvg，将 `--server_lr` 改为 `1.0`。
 
 ```bash
-python -u algorithms/expert_fedavg.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertFedAvg
+python -u algorithms/expert_fedavg.py --dataset cifar10 --dim 128 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertFedAvg
 ```
 
 ### ExpertJointCRAFT
@@ -59,7 +80,7 @@ python -u algorithms/expert_fedavg.py --dim 128 --m 200 --frac 20 --T 500 --seed
 将同一专家的 FC1 和 FC2 合并后执行 CRAFT 聚合。
 
 ```bash
-python -u algorithms/expert_joint_craft.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertJointCRAFT
+python -u algorithms/expert_joint_craft.py --dataset cifar10 --dim 128 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertJointCRAFT
 ```
 
 ## 4. 查看实验结果
@@ -68,7 +89,7 @@ python -u algorithms/expert_joint_craft.py --dim 128 --m 200 --frac 20 --T 500 -
 
 | 文件 | 用途 |
 | --- | --- |
-| `config_used.yaml` | 核对本次训练实际生效的参数 |
+| `config_used.yaml` | 核对本次训练参数及文本分词长度、截断条数（length_stats） |
 | `partition_summary.json` | 核对客户端数据划分 |
 | `results.csv` | 查看逐轮测试准确率、损失和历史最佳准确率 |
 | `summary.json` | 查看最佳准确率、对应轮次和逐轮记录 |
@@ -78,7 +99,7 @@ python -u algorithms/expert_joint_craft.py --dim 128 --m 200 --frac 20 --T 500 -
 
 下表列出上述启动命令生效后的配置。公共参数来自 [base.py](algorithms/base.py) 和命令行，HERA 专属参数由 [expert_manifold.py](algorithms/expert_manifold.py) 读取。
 
-### 四种算法共用
+### CIFAR-10 四种算法共用（其他任务差异见第 2 节）
 
 | 项目 | 参数 | 常用值 |
 | --- | --- | --- |

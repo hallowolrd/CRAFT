@@ -1,6 +1,6 @@
 """CRAFT federated learning 公共基础模块。
 
-负责统一配置管理、数据处理、SwitchViT 模型构建、客户端本地训练、服务端协调、
+负责统一配置管理、数据处理、SwitchViT 和 SwitchTransformer 模型构建、客户端本地训练、服务端协调、
 训练循环、日志记录、结果落盘，以及 CRAFT 投影求解器等公共聚合原语。
 具体专家聚合策略放在同目录下的算法文件里，通过 ``base.main(...)`` 注入。
 """
@@ -15,6 +15,7 @@ import io
 import json
 import logging
 import os
+from pathlib import Path
 import random
 import re
 import sys
@@ -100,8 +101,17 @@ SUPPORTED_ALGS = {
     "fedavg",
     "expert_craft",
 }
-# 旧版 cfg 校验：data_protocol 目前只支持官方划分。
-SUPPORTED_PROTOCOLS = {"cifar10_official"}
+# Classes, official train size, official test size. SST uses sentence roots only.
+DATASETS = {
+    "cifar10": (10, 50000, 10000),
+    "cifar100": (100, 50000, 10000),
+    "agnews": (4, 120000, 7600),
+    "sst2": (2, 6920, 1821),
+    "sst5": (5, 8544, 2210),
+}
+TEXT_LENGTHS = {"agnews": 128, "sst2": 64, "sst5": 64}
+SUPPORTED_PROTOCOLS = {f"{name}_official" for name in DATASETS}
+
 
 # 专家 FFN 参数名与 group key 的匹配模式。
 EXPERT_PARAM_PATTERN = re.compile(
@@ -135,43 +145,41 @@ def load_cfg(arg, algorithm_name=None):
     """Load and merge configuration from multiple sources with hierarchical priority."""
     arg_cmd = vars(arg)
 
-    def _normalize_dataset_name(raw_dataset):
-        """Normalize dataset names used in this codebase."""
-        if raw_dataset is None:
-            return None
-        return str(raw_dataset).lower()
-
     def _parse_alg_name(raw_alg):
         """Normalize algorithm names for config lookup."""
         if not raw_alg:
             return ""
         return str(raw_alg).lower()
 
-    cfg = OmegaConf.create(DEFAULT_CONFIG)
-
-    cfg_path = getattr(arg, "cfg", None)
-    if cfg_path:
-        user_cfg = OmegaConf.load(cfg_path)
-        cfg = OmegaConf.merge(cfg, user_cfg)
-
-    arg_cmd = {k: v for k, v in arg_cmd.items() if v is not None}
-    cfg = OmegaConf.merge(cfg, OmegaConf.create(arg_cmd))
-
-    if getattr(cfg, "dataset", None) is not None:
-        cfg.dataset = _normalize_dataset_name(cfg.dataset)
-
-    supported_datasets = {"cifar10"}
-    if str(getattr(cfg, "dataset", "")).lower() not in supported_datasets:
-        raise ValueError(
-            f"Unsupported dataset: {cfg.dataset}. Supported datasets: cifar10."
-        )
-
-    model_lower = str(getattr(cfg, "model", "")).lower()
-    supported_models = {"switch_vit", "switchvit"}
-    if model_lower not in supported_models:
-        raise ValueError(
-            f"Unsupported model: {cfg.model}. Supported models: switch_vit."
-        )
+    # Explicit CLI > YAML > dataset preset > common defaults.
+    user = OmegaConf.load(arg.cfg) if getattr(arg, "cfg", None) else OmegaConf.create({})
+    cli = {k: v for k, v in arg_cmd.items() if v is not None}
+    overrides = OmegaConf.merge(user, cli)
+    name = _normalize_dataset_name(overrides.get("dataset", DEFAULT_CONFIG["dataset"]))
+    if name not in DATASETS:
+        raise ValueError(f"Unknown dataset {name}. Choose from {tuple(DATASETS)}")
+    text = name in TEXT_LENGTHS
+    small = name in ("sst2", "sst5")
+    model = "switch_transformer" if text else "switch_vit"
+    optimizer = str(overrides.get("optimizer", "adamw" if text else "sgd")).lower()
+    if optimizer not in ("adamw", "sgd"):
+        raise ValueError("optimizer must be adamw or sgd")
+    preset = dict(model=model, data_protocol=f"{name}_official",
+                  m=100 if small else 200, frac=10 if small else 20,
+                  min_samples=5 if small else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
+                  weight_decay=0.01 if optimizer == "adamw" else 0.0)
+    if name != "cifar10" and (algorithm_name or overrides.get("alg", CRAFT_ALG)) != CRAFT_ALG:
+        preset["shared_step_policy"] = "unified"
+    if text:
+        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522)
+    cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, overrides)
+    cfg.dataset, cfg.optimizer = name, optimizer
+    cfg.num_classes = DATASETS[name][0]
+    if str(cfg.model).lower().replace("_", "") != model.replace("_", ""):
+        raise ValueError(f"{name} requires {model}")
+    cfg.model = model
+    if cfg.min_samples < 1 or (text and cfg.max_length < 3):
+        raise ValueError("Require min_samples >= 1 and text max_length >= 3")
 
     if algorithm_name:
         # 算法入口脚本决定算法名，忽略 cfg / --alg 中的旧值。
@@ -194,7 +202,7 @@ def load_cfg(arg, algorithm_name=None):
         raise ValueError("Full-model CRAFT has no shared FedAvg step. Use expert_craft.")
 
     cfg_protocol = str(getattr(cfg, "data_protocol", "") or "").lower()
-    if cfg_protocol not in SUPPORTED_PROTOCOLS:
+    if cfg_protocol != f"{name}_official":
         raise ValueError(
             f"Unsupported data protocol: {cfg.data_protocol}. "
             f"Supported protocols: {', '.join(sorted(SUPPORTED_PROTOCOLS))}."
@@ -366,6 +374,11 @@ def args_parser():
     args.add_argument("--T", type=int, help="number of training rounds")
     args.add_argument("--lr", type=float, help="learning rate")
     args.add_argument("--seed", type=int, help="seed")
+    args.add_argument("--min_samples", type=int, help="minimum training samples per client")
+    args.add_argument("--max_length", type=int, help="maximum text tokens including CLS and SEP")
+    args.add_argument("--optimizer", type=str.lower, choices=["sgd", "adamw"])
+    args.add_argument("--weight_decay", type=float)
+    args.add_argument("--dataset_root", type=str, help="dataset cache directory")
     args.add_argument("--dataset", type=str, help="name of the dataset")
     args.add_argument("--m", type=int, help="number of users")
     args.add_argument("--frac", type=float, help="active clients per round")
@@ -462,7 +475,7 @@ def _normalize_dataset_name(dataset_name):
     """Normalize dataset aliases to canonical internal names."""
     if dataset_name is None:
         return dataset_name
-    return str(dataset_name).lower()
+    return re.sub(r"[-_ ]", "", str(dataset_name).lower())
 
 
 def _as_numpy(array_like):
@@ -689,11 +702,6 @@ class ArrayDataset(Dataset):
         return img, label
 
 
-def _is_official_protocol(cfg):
-    """Return True for the official CIFAR-10 split protocol."""
-    return str(getattr(cfg, "data_protocol", "") or "").lower() == "cifar10_official"
-
-
 def partition_digest(dataset, num_clients):
     """Return (sha256 hex, total samples) of the client -> train-index assignment."""
     digest = hashlib.sha256()
@@ -707,29 +715,12 @@ def partition_digest(dataset, num_clients):
     return digest.hexdigest(), total
 
 
-def _init_official_cifar10(
-    cfg,
-    dataset_train,
-    dataset_test,
-    trans_train,
-    trans_test,
-    min_total_samples_per_client=20,
-):
-    """Official CIFAR-10 split: 50,000 training images to clients, 10,000 kept on the server."""
-    if str(cfg.dataset).lower() != "cifar10":
-        raise ValueError("data_protocol=cifar10_official requires dataset=cifar10.")
-
-    train_data, train_labels = _extract_arrays(dataset_train)
-    test_data, test_labels = _extract_arrays(dataset_test)
-    if len(train_labels) != 50000 or len(test_labels) != 10000:
-        raise ValueError(
-            "Official CIFAR-10 split expects 50,000 train / 10,000 test images, got "
-            f"{len(train_labels)} / {len(test_labels)}."
-        )
-
-    client_train = ArrayDataset(train_data, train_labels, transform=trans_train)
-    server_test = ArrayDataset(test_data, test_labels, transform=trans_test)
-
+def _partition_train(cfg, client_train, server_test, min_total_samples_per_client):
+    train_labels = client_train.labels
+    expected = DATASETS[cfg.dataset][1:]
+    if (len(train_labels), len(server_test)) != expected:
+        raise ValueError(f"{cfg.dataset}: expected train/test sizes {expected}, "
+                         f"got {len(train_labels)}/{len(server_test)}")
     partition = _resolve_partition(cfg)
     rng = np.random.default_rng(getattr(cfg, "seed", None))
     if partition == "iid":
@@ -762,48 +753,126 @@ def _init_official_cifar10(
     return dataset
 
 
-def init_dataset(cfg, min_total_samples_per_client=20):
-    """Initialize the official CIFAR-10 split and partition it across clients."""
-    cfg.dataset = _normalize_dataset_name(getattr(cfg, "dataset", None))
-    path = _dataset_root(cfg)
+def init_dataset(cfg, min_total_samples_per_client=None):
+    """Partition only official training data. Keep evaluation splits on the server."""
+    root = _dataset_root(cfg)
+    minimum = cfg.min_samples if min_total_samples_per_client is None else min_total_samples_per_client
+    if cfg.dataset in TEXT_LENGTHS:
+        train, test, dev = _load_text(cfg, Path(root) / "text")
+        data = _partition_train(cfg, train, test, minimum)
+        if dev is not None:
+            data["validation"] = dev
+            cfg.data_validation = len(dev)
+        return data
 
     if cfg.dataset == "cifar10":
+        source = datasets.CIFAR10
         mean, std = (0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)
-        trans_train = transforms.Compose(
-            [
-                transforms.RandomCrop(32, padding=4),
-                transforms.RandomHorizontalFlip(),
-                transforms.ToTensor(),
-                transforms.Normalize(mean, std),
-            ]
-        )
-        trans_test = transforms.Compose([transforms.ToTensor(), transforms.Normalize(mean, std)])
-        dataset_train = datasets.CIFAR10(root=path, train=True, download=True)
-        dataset_test = datasets.CIFAR10(root=path, train=False, download=True)
-        cfg.num_classes = 10
-
+    elif cfg.dataset == "cifar100":
+        source = datasets.CIFAR100
+        mean, std = (0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)
     else:
-        raise ValueError(
-            f"Invalid dataset: {cfg.dataset}. Supported datasets: cifar10."
-        )
+        raise ValueError(f"Unknown dataset {cfg.dataset}")
+    normalize = transforms.Normalize(mean, std)
+    train_transform = transforms.Compose([
+        transforms.RandomCrop(32, padding=4), transforms.RandomHorizontalFlip(),
+        transforms.ToTensor(), normalize,
+    ])
+    test_transform = transforms.Compose([transforms.ToTensor(), normalize])
+    train = ArrayDataset(*_extract_arrays(source(root=root, train=True, download=True)),
+                         transform=train_transform)
+    test = ArrayDataset(*_extract_arrays(source(root=root, train=False, download=True)),
+                        transform=test_transform)
+    return _partition_train(cfg, train, test, minimum)
 
-    cfg.data_train = len(dataset_train)
-    cfg.data_test = len(dataset_test)
 
-    if not _is_official_protocol(cfg):
-        raise ValueError(
-            "Only data_protocol='cifar10_official' is supported: 50,000 training images "
-            "are partitioned across clients and the untouched 10,000-image official test "
-            "split is kept on the server."
-        )
-    return _init_official_cifar10(
-        cfg,
-        dataset_train,
-        dataset_test,
-        trans_train,
-        trans_test,
-        min_total_samples_per_client=min_total_samples_per_client,
-    )
+# Fixed source digests keep all runs on the same splits and WordPiece vocabulary.
+_AG = "https://raw.githubusercontent.com/mhjabreel/CharCnn_Keras/master/data/ag_news_csv/"
+_SST = "https://raw.githubusercontent.com/harvardnlp/sent-conv-torch/master/data/"
+_TEXT_FILES = {
+    "tokenizer.json": ("https://huggingface.co/google-bert/bert-base-uncased/resolve/main/",
+                       "ce64fce797c24f68df90b40a3f74f579b336a493db14bd583fd520ea0d8c9a98"),
+    "train.csv": (_AG, "76a0a2d2f92b286371fe4d4044640910a04a803fdd2538e0f3f29a5c6f6b672e"),
+    "test.csv": (_AG, "521465c2428ed7f02f8d6db6ffdd4b5447c1c701962353eb2c40d548c3c85699"),
+    "stsa.fine.train": (_SST, "9b52b5f686ed438d4d0274c385369251b3d579b578fddd340ba8a9bae2ca4bee"),
+    "stsa.fine.dev": (_SST, "b2f76c62b960f9fda5c6d751edb125abab4f878eb94a8754239b7f4af647f4c3"),
+    "stsa.fine.test": (_SST, "0e2ebb450c231f7b3d67fc932066e7bb26ae7bad8c88488f45ed44ef02eb3c73"),
+}
+
+
+def _text_file(root, name):
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / name
+    prefix, digest = _TEXT_FILES[name]
+    if not path.exists():
+        torch.hub.download_url_to_file(prefix + name, str(path), hash_prefix=digest)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError(f"Unexpected contents of {path}. Check the dataset cache.")
+    return path
+
+
+def _text_examples(stream, name):
+    if name == "agnews":
+        for label, title, description in csv.reader(stream):
+            yield title + " " + description, int(label) - 1
+    else:
+        for line in stream:
+            label, sentence = line.strip().split(" ", 1)
+            label = int(label)
+            if name == "sst2":
+                if label == 2:
+                    continue
+                label = int(label > 2)
+            yield sentence, label
+
+
+class TextDataset(Dataset):
+    def __init__(self, examples, tokenizer, limit):
+        texts, labels = zip(*examples)
+        self.labels = np.asarray(labels, dtype=np.int64)
+        self.tokens = []
+        lengths = []
+        for start in range(0, len(texts), 1024):
+            for encoding in tokenizer.encode_batch(list(texts[start:start + 1024])):
+                ids = encoding.ids
+                lengths.append(len(ids))
+                # Retain both special tokens even on truncated examples.
+                self.tokens.append(torch.tensor(ids[:limit - 1] + [ids[-1]]
+                                                if len(ids) > limit else ids, dtype=torch.long))
+        self.stats = dict(mean=float(np.mean(lengths)), p95=float(np.percentile(lengths, 95)),
+                          maximum=max(lengths), truncated=sum(n > limit for n in lengths))
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, index):
+        return self.tokens[index], int(self.labels[index])
+
+
+def _pad_text(batch):
+    tokens, labels = zip(*batch)
+    return nn.utils.rnn.pad_sequence(tokens, batch_first=True, padding_value=0), torch.tensor(labels)
+
+
+def _load_text(cfg, root):
+    from tokenizers import Tokenizer
+
+    tokenizer = Tokenizer.from_file(str(_text_file(root, "tokenizer.json")))
+    tokenizer.no_padding()
+    tokenizer.no_truncation()
+    if tokenizer.token_to_id("[PAD]") != 0 or tokenizer.get_vocab_size() != cfg.vocab_size:
+        raise ValueError("Expected the bert-base-uncased vocabulary with PAD=0")
+    cfg.tokenizer = "google-bert/bert-base-uncased"
+    cfg.length_stats = {}
+
+    def load(split):
+        filename = f"{split}.csv" if cfg.dataset == "agnews" else f"stsa.fine.{split}"
+        with _text_file(root, filename).open(encoding="utf-8", newline="") as stream:
+            data = TextDataset(_text_examples(stream, cfg.dataset), tokenizer, cfg.max_length)
+        cfg.length_stats[split] = data.stats
+        return data
+
+    return load("train"), load("test"), None if cfg.dataset == "agnews" else load("dev")
 
 
 class DatasetSplit(Dataset):
@@ -945,8 +1014,18 @@ class Block(nn.Module):
         else:
             self.ffn = DenseFFN(dim, mlp_hidden)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, padding_mask=None) -> torch.Tensor:
         h = self.norm1(x)
+        if padding_mask is not None:
+            attn_out, _ = self.attn(h, h, h, key_padding_mask=padding_mask, need_weights=False)
+            x = x + attn_out
+            # Pack valid tokens before routing, so padding never reaches an expert.
+            valid = ~padding_mask
+            tokens = self.norm2(x[valid]).unsqueeze(0)
+            update = torch.zeros_like(x)
+            update[valid] = self.ffn(tokens).squeeze(0)
+            return x + update
+
         attn_out, _ = self.attn(h, h, h, need_weights=False)
         x = x + attn_out
         x = x + self.ffn(self.norm2(x))
@@ -954,7 +1033,7 @@ class Block(nn.Module):
 
 
 class SwitchViT(nn.Module):
-    """CIFAR-10 Switch Transformer (ViT backbone with top-2 MoE blocks)."""
+    """CIFAR Switch Transformer (ViT backbone with top-2 MoE blocks)."""
 
     def __init__(self, cfg) -> None:
         super().__init__()
@@ -1024,6 +1103,37 @@ class SwitchViT(nn.Module):
         return [m for m in self.modules() if isinstance(m, MoEFFN)]
 
 
+class SwitchTransformer(nn.Module):
+    """Randomly initialized text encoder using the same expert groups as SwitchViT."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        dim = cfg.dim
+        self.embedding = nn.Embedding(cfg.vocab_size, dim, padding_idx=0)
+        self.pos_embed = nn.Parameter(torch.zeros(1, cfg.max_length, dim))
+        self.blocks = nn.ModuleList([
+            Block(dim, cfg.num_heads, int(dim * cfg.mlp_ratio), i in cfg.moe_layers,
+                  cfg.num_experts, cfg.top_k) for i in range(cfg.depth)
+        ])
+        self.norm = nn.LayerNorm(dim)
+        self.head = nn.Linear(dim, cfg.num_classes)
+        self.apply(_init_module)
+        nn.init.trunc_normal_(self.embedding.weight, std=0.02)
+        with torch.no_grad():
+            self.embedding.weight[0].zero_()
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+
+    def forward(self, ids):
+        padding_mask = ids.eq(0)
+        x = self.embedding(ids) + self.pos_embed[:, :ids.size(1)]
+        for block in self.blocks:
+            x = block(x, padding_mask)
+        return self.head(self.norm(x[:, 0]))
+
+    def moe_layers(self):
+        return [m for m in self.modules() if isinstance(m, MoEFFN)]
+
+
 def _init_module(module: nn.Module) -> None:
     """Apply the specified initialisation, skipping nn.MultiheadAttention."""
     if isinstance(module, nn.MultiheadAttention):
@@ -1052,8 +1162,10 @@ def init_model(cfg, requires_grad=True):
     model_name = str(cfg.model).lower()
     if model_name in {"switch_vit", "switchvit"}:
         model = build_switch_vit(cfg)
+    elif model_name == "switch_transformer":
+        model = SwitchTransformer(cfg)
     else:
-        raise ValueError(f"Invalid model: {cfg.model}. Supported model: switch_vit")
+        raise ValueError(f"Invalid model: {cfg.model}")
 
     model.loss = get_loss_func(cfg)
     cfg.dir_res = create_folder(cfg)
@@ -1228,6 +1340,8 @@ def init_optimizer(cfg, model, t):
     lr = resolve_round_lr(cfg, t)
     momentum = float(getattr(cfg, "momentum", 0.0) or 0.0)
     weight_decay = float(getattr(cfg, "weight_decay", 0.0) or 0.0)
+    if getattr(cfg, "optimizer", "sgd") == "adamw":
+        return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     if momentum or weight_decay:
         return torch.optim.SGD(
             model.parameters(), lr=lr, momentum=momentum, weight_decay=weight_decay
@@ -1237,12 +1351,8 @@ def init_optimizer(cfg, model, t):
 
 def init_data_loader(cfg, dataset_i, shuffle=True):
     """Initialize a DataLoader for local client training."""
-    dataset_len = len(dataset_i)
-    if cfg.bs:
-        data_loader = DataLoader(dataset_i, batch_size=cfg.bs, shuffle=shuffle)
-    else:
-        data_loader = DataLoader(dataset_i, batch_size=dataset_len, shuffle=shuffle)
-    return data_loader
+    return DataLoader(dataset_i, batch_size=cfg.bs or len(dataset_i), shuffle=shuffle,
+                      collate_fn=_pad_text if cfg.dataset in TEXT_LENGTHS else None)
 
 
 def resolve_round_lr(cfg, t):
@@ -1368,12 +1478,8 @@ class DispatchLogger:
 # 7. 联邦训练流程（原 fed/federate.py）
 # ============================================================================
 
-OFFICIAL_PROTOCOL = "cifar10_official"
-
-
 def is_official_protocol(cfg):
-    """Return True when the run evaluates on the official CIFAR-10 test split."""
-    return str(getattr(cfg, "data_protocol", "") or "").lower() == OFFICIAL_PROTOCOL
+    return cfg.data_protocol in SUPPORTED_PROTOCOLS
 
 
 def record_dispatch(clients, res_clients, round_t):
@@ -1489,7 +1595,7 @@ def FL_train(cfg, server, clients, dataset):
         server.aggregate(res_clients)
         del res_clients["models"]
 
-        # Score the global model on the official 10,000-image test split.
+        # Score the global model on the official test split.
         run_time = (time.time() - train_start_time) / 60
         eval_result = evaluate_server_test(
             cfg, server, dataset, log, phase="post_aggregate", round_t=t, run_time=run_time
@@ -1617,7 +1723,7 @@ def save_partition_artifacts(cfg, dataset, log):
         f"protocol={cfg.data_protocol}",
         f"num_clients={cfg.m}",
         f"train_samples_total={total}",
-        f"expected_train_total=50000",
+        f"expected_train_total={len(dataset['train'])}",
         f"server_test_samples={len(dataset['server_test'])}",
         f"partition={cfg.partition}",
         f"dir_alpha={cfg.dir_alpha}",
@@ -1657,13 +1763,14 @@ def prepare_server_test_loader(cfg, server, dataset):
         drop_last=False,
         num_workers=0,
         generator=generator,
+        collate_fn=_pad_text if cfg.dataset in TEXT_LENGTHS else None,
     )
     server.eval_loader = loader
     return loader
 
 
 def evaluate_server_test(cfg, server, dataset, log, phase, round_t, run_time=None):
-    """Evaluate the global model on the official CIFAR-10 test split."""
+    """Evaluate the global model on the official test split."""
     loader = getattr(server, "eval_loader", None)
     if loader is None:
         loader = prepare_server_test_loader(cfg, server, dataset)
