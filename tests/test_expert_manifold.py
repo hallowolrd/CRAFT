@@ -19,11 +19,10 @@ from expert_craft import ExpertCRAFT
 from expert_manifold import ExpertManifold, DirectionBank, Sphere, independent_step
 
 
-def config(mode):
+def config():
     cfg = base.load_cfg(argparse.Namespace(shared_server_lr=1.0), "expert_manifold")
     cfg.update(dict(m=6, T=3, input_size=8, dim=12, depth=2, moe_layers=[1], num_heads=3,
-                    num_classes=10, device="cpu", sample_weights=[.1,.1,.1,.2,.2,.3],
-                    manifold_mode=mode))
+                    num_classes=10, device="cpu", sample_weights=[.1,.1,.1,.2,.2,.3]))
     return cfg
 
 
@@ -49,7 +48,7 @@ class ManifoldTest(unittest.TestCase):
         self.assertEqual(independent_step(s, good, weights[:1], .1)[1], 0.)
 
     def test_cache_weighting_and_expiry(self):
-        cfg = config("R5-C")
+        cfg = config()
         alg = ExpertManifold(cfg, base.build_switch_vit(cfg))
         alg.round_id = 12
         ids, w, age = alg._absent({0:1, 1:2, 2:11, 3:10, 4:-1}, [3], torch.ones(1))
@@ -83,7 +82,7 @@ class ManifoldTest(unittest.TestCase):
 
     def test_a6_multiround(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = config("R5-C")
+            cfg = config()
             folder = Path(tmp)
             model = base.build_switch_vit(cfg)
             alg = ExpertManifold(cfg, model)
@@ -128,7 +127,7 @@ class ManifoldTest(unittest.TestCase):
             self.assertEqual(len(rows), 32)
 
     def test_zero_angle_and_bypass(self):
-        cfg = config("R5-C")
+        cfg = config()
         cfg.max_angle = 0.
         model = base.build_switch_vit(cfg)
         alg = ExpertManifold(cfg, model)

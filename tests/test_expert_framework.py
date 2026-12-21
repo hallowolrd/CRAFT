@@ -108,8 +108,7 @@ def test_readme_training_commands(monkeypatch):
         assert (cfg.server_lr, cfg.shared_server_lr, cfg.shared_step_policy) == (0.1, 1., "unified")
         assert cfg.expert_rho_mode == "sample_count"
     cfg = next(c for c in runs if c.alg == "expert_manifold")
-    assert (cfg.manifold_mode, cfg.history_window, cfg.memory_decay, cfg.max_angle) == (
-        "R5-C", 10, .9, .35)
+    assert (cfg.history_window, cfg.memory_decay, cfg.max_angle) == (10, .9, .35)
 
 
 def test_switch_vit_default_and_legacy_width(monkeypatch):

@@ -120,12 +120,11 @@ def write_rows(folder, name, rows):
 class ExpertManifold(ExpertCRAFT):
     def __init__(self, cfg, model):
         super().__init__(cfg, model)
-        self.mode = getattr(cfg, "manifold_mode", "R5-C")
         self.window = int(getattr(cfg, "history_window", 10))
         self.decay = float(getattr(cfg, "memory_decay", .9))
         self.cap = float(getattr(cfg, "max_angle", .35))
-        if self.mode != "R5-C" or self.expert_rho_mode != "sample_count":
-            raise ValueError("Require R5-C and sample_count")
+        if self.expert_rho_mode != "sample_count":
+            raise ValueError("Require expert_rho_mode=sample_count")
         if not (self.window > 0 and 0 < self.decay <= 1 and 0 <= self.cap <= math.pi/2):
             raise ValueError("Require window > 0, decay in (0,1] and angle in [0,pi/2]")
         self.banks = {}
@@ -138,7 +137,7 @@ class ExpertManifold(ExpertCRAFT):
         active = lengths > 0
         U = g[active] / lengths[active, None]
         prev = self.previous_expert_updates.get(key)
-        row = dict(round=self.round_id, group=key, mode=self.mode, seed=self.cfg.seed,
+        row = dict(round=self.round_id, group=key, mode="R5-C", seed=self.cfg.seed,
                    usable=len(U), status="ok", cached=0, history_age=None,
                    conflict_before=None, conflict_after=None, rotation_angle=0.,
                    history_retained_cosine=None, requested_angle=None, replay_miss=0,
@@ -225,7 +224,6 @@ class ExpertManifold(ExpertCRAFT):
 
 def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--manifold_mode", default="R5-C", choices=("R5-C",))
     parser.add_argument("--history_window", type=int, default=10)
     parser.add_argument("--memory_decay", type=float, default=.9)
     parser.add_argument("--max_angle", type=float, default=.35)

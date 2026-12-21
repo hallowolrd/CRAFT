@@ -124,7 +124,6 @@ python -u algorithms/expert_joint_craft.py --dataset cifar10 --dim 128 --T 500 -
 
 | 参数 | 常用值 | 含义 |
 | --- | --- | --- |
-| `manifold_mode` | R5-C | 默认聚合模式 |
 | `history_window` | 10 | 最多使用过去 10 轮内的历史方向 |
 | `memory_decay` | 0.9 | 历史权重每过一轮乘以 0.9 |
 | `max_angle` | 0.35 | 最大旋转角度，单位为弧度 |
