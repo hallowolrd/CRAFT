@@ -1,9 +1,8 @@
-"""R5-B/C and controlled history, direction and norm ablations."""
+"""HERA (A6): history-aware expert aggregation on the CRAFT sphere."""
 from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import math
 import time
 from pathlib import Path
@@ -14,11 +13,72 @@ import torch.nn.functional as F
 
 import base
 from expert_craft import ExpertCRAFT
-from manifold_ops import (EPS, GEOMETRY, geometry_step, Sphere, euclidean_step, independent_step,
-                          mean_alignment_step, random_sphere_step)
 
-MODES = ("R5-B", "R5-C", "D2", "D3", "D4") + GEOMETRY
-REPLAY = ("D3", "D4")
+EPS = 1e-12
+TOL = 1e-5
+
+
+class Sphere:
+    """A CRAFT solution and its fixed-projection, fixed-norm history sphere."""
+
+    def __init__(self, U, rho, h):
+        self.U = U
+        self.pinv = torch.linalg.pinv(U)
+        self.q = self.null(h)
+        self.radius = float(self.q.norm())
+        # Match base.py's evaluation order even when pinv truncates small singular values.
+        self.d = h + self.pinv @ (rho - U @ h)
+
+    def null(self, x):
+        return x - self.pinv @ (self.U @ x)
+
+    def tangent(self, x):
+        if self.radius <= EPS:
+            return torch.zeros_like(x)
+        y = self.null(x)
+        return y - self.q * ((y @ self.q) / self.q.square().sum())
+
+    def rotate(self, unit_tangent, angle):
+        if angle == 0:
+            return self.d
+        return (self.d + (math.cos(angle) - 1) * self.q
+                + (self.radius * math.sin(angle)) * unit_tangent)
+
+    def errors(self, d):
+        drift = float((self.U @ (d - self.d)).norm())
+        relative = float((d.norm() - self.d.norm()).abs()) / max(float(self.d.norm()), EPS)
+        return drift, relative
+
+    def valid(self, d):
+        drift, relative = self.errors(d)
+        return drift <= TOL and relative <= TOL
+
+
+def independent_step(sphere, history, weights, cap):
+    """Backtrack along the sphere until negative conflict strictly decreases."""
+    scores = history @ sphere.d
+
+    def loss(s):
+        return float(weights @ s.clamp_max(0).square())
+
+    before = loss(scores)
+    angle, status = 0., "no_descent"
+    candidate = sphere.d
+    coeff = weights * (-scores).clamp_min(0)
+    tangent = sphere.tangent(coeff @ history)
+    size = float(tangent.norm())
+    if size <= EPS:
+        status = "zero_tangent"
+    else:
+        unit = tangent / size
+        for k in range(6):
+            a = cap / (2 ** k)
+            proposal = sphere.rotate(unit, a)
+            trial = history @ proposal
+            if loss(trial) < before and sphere.valid(proposal):
+                candidate, angle, status = proposal, a, "ok"
+                break
+    return candidate, angle, status, before, loss(history @ candidate)
 
 
 class DirectionBank:
@@ -48,28 +108,6 @@ class DirectionBank:
         return torch.stack([self.directions[i] for i in ids]).to(like)
 
 
-def read_schedule(path, groups, rounds, seed, cap):
-    """Require a complete, unambiguous A5 schedule including round zero."""
-    groups = set(groups)
-    schedule = {}
-    with Path(path).open(newline="", encoding="utf-8-sig") as f:
-        reader = csv.DictReader(f)
-        required = {"round", "group", "seed", "mode", "rotation_angle"}
-        if not required.issubset(reader.fieldnames or []):
-            raise ValueError(f"Missing replay columns in {path}")
-        for row in reader:
-            t, group = int(row["round"]), row["group"]
-            angle = float(row["rotation_angle"])
-            if (row["mode"] != "R5-C" or int(row["seed"]) != seed
-                    or not 0 <= t < rounds or group not in groups
-                    or not 0 <= angle <= cap or (t, group) in schedule):
-                raise ValueError(f"Invalid or duplicate replay row {reader.line_num} in {path}")
-            schedule[t, group] = angle
-    if len(schedule) != rounds * len(groups):
-        raise ValueError(f"Incomplete angle replay in {path}")
-    return schedule
-
-
 def write_rows(folder, name, rows):
     if rows and folder:
         with (Path(folder) / name).open("a", newline="", encoding="utf-8") as f:
@@ -82,23 +120,14 @@ def write_rows(folder, name, rows):
 class ExpertManifold(ExpertCRAFT):
     def __init__(self, cfg, model):
         super().__init__(cfg, model)
-        self.mode = cfg.manifold_mode
+        self.mode = getattr(cfg, "manifold_mode", "R5-C")
         self.window = int(getattr(cfg, "history_window", 10))
-        self.decay = float(getattr(cfg, "memory_decay", .9)) if self.mode != "R5-B" else 1.
-        self.cap = float(getattr(cfg, "max_angle", .1))
-        if self.mode not in MODES or self.expert_rho_mode != "sample_count":
-            raise ValueError("Require a supported manifold mode and sample_count")
+        self.decay = float(getattr(cfg, "memory_decay", .9))
+        self.cap = float(getattr(cfg, "max_angle", .35))
+        if self.mode != "R5-C" or self.expert_rho_mode != "sample_count":
+            raise ValueError("Require R5-C and sample_count")
         if not (self.window > 0 and 0 < self.decay <= 1 and 0 <= self.cap <= math.pi/2):
             raise ValueError("Require window > 0, decay in (0,1] and angle in [0,pi/2]")
-        replay = getattr(cfg, "angle_replay", None)
-        if bool(replay) != (self.mode in REPLAY):
-            raise ValueError("--angle_replay is required only for D3 and D4")
-        self.schedule = None
-        if replay:
-            if self.mode == "D4" and self.cap >= math.pi/2:
-                raise ValueError("D4 requires max_angle < pi/2")
-            keys = [self.groups[i]["key"] for i in self.expert_group_ids]
-            self.schedule = read_schedule(replay, keys, cfg.T + 1, cfg.seed, self.cap)
         self.banks = {}
         self.sample_mass = list(map(float, cfg.sample_weights))
 
@@ -142,20 +171,6 @@ class ExpertManifold(ExpertCRAFT):
             if sphere.radius > EPS:
                 row["history_retained_cosine"] = float(F.cosine_similarity(
                     sphere.q, sphere.q + (d - sphere.d), dim=0).clamp(-1, 1))
-        row["correction_norm"] = float((d - sphere.d).norm()) if sphere else 0.
-        if self.mode in GEOMETRY:
-            # M1 can change the row-space component too. Measure the angle of
-            # the actual null component, not the entire displaced vector.
-            row["rotation_angle"] = 0.
-            if sphere is not None and sphere.radius > EPS and row["status"] == "ok":
-                delta = d - sphere.d
-                q_new = sphere.q + (sphere.null(delta) if self.mode == "M1" else delta)
-                if float(q_new.norm()) > EPS:
-                    cosine = F.cosine_similarity(sphere.q, q_new, dim=0, eps=EPS)
-                    row["history_retained_cosine"] = float(cosine.clamp(-1, 1))
-                    row["rotation_angle"] = math.acos(row["history_retained_cosine"])
-                else:
-                    row["history_retained_cosine"] = row["rotation_angle"] = None
         self.rows.append(row)
         return d
 
@@ -171,47 +186,22 @@ class ExpertManifold(ExpertCRAFT):
     def aggregate_expert(self, ctx):
         key = ctx.group_key
         sphere, d, row = self._start(key, ctx.client_updates, ctx.weights, ctx.client_ids)
-        requested = self.schedule[self.round_id, key] if self.schedule is not None else self.cap
-        row["requested_angle"] = requested
-        row["accepted_budget_angle"] = None
+        row["requested_angle"] = self.cap
         if row["status"] == "ok":
             bank = self.banks[key]
             ids, weights, age = self._absent(bank.last, ctx.client_ids, d)
             row.update(cached=len(ids), history_age=age)
             history = F.normalize(bank.read(ids, d), dim=1) if ids else None
-            if self.mode in REPLAY:
-                if self.mode == "D3":
-                    # Stable across processes and independent of model/training RNG.
-                    tag = f"D3:{self.cfg.seed}:{self.round_id}:{key}".encode()
-                    seed = int.from_bytes(hashlib.sha256(tag).digest()[:8], "big")
-                    d, angle, status = random_sphere_step(sphere, requested, seed)
-                elif history is None:
-                    angle, status = 0., "no_cache"
-                else:
-                    d, angle, status = euclidean_step(sphere, history, weights, requested)
-                row.update(rotation_angle=angle, status=status)
-                if history is not None:
-                    def loss(x):
-                        return float(weights @ (history @ x).clamp_max(0).square())
-                    row.update(conflict_before=loss(sphere.d), conflict_after=loss(d))
-            elif history is None:
+            if history is None:
                 row["status"] = "no_cache"
             else:
-                if self.mode in GEOMETRY:
-                    d, angle, status, before, after = geometry_step(
-                        sphere, history, weights, self.cap, self.mode)
-                else:
-                    step = mean_alignment_step if self.mode == "D2" else independent_step
-                    d, angle, status, before, after = step(sphere, history, weights, self.cap)
-                row["accepted_budget_angle"] = angle
+                d, angle, status, before, after = independent_step(sphere, history, weights, self.cap)
                 row.update(status=status, rotation_angle=angle,
                            conflict_before=before, conflict_after=after)
                 if angle > 0:
                     row["backtracking_steps"] = round(math.log2(self.cap / angle))
                 elif status == "no_descent":
                     row["backtracking_steps"] = 5
-        if self.schedule is not None:
-            row["replay_miss"] = int(row["rotation_angle"] != requested)
         return self._finish(sphere, d, row)
 
     @torch.no_grad()
@@ -235,16 +225,13 @@ class ExpertManifold(ExpertCRAFT):
 
 def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--manifold_mode", required=True, choices=MODES)
+    parser.add_argument("--manifold_mode", default="R5-C", choices=("R5-C",))
     parser.add_argument("--history_window", type=int, default=10)
     parser.add_argument("--memory_decay", type=float, default=.9)
-    parser.add_argument("--max_angle", type=float, default=.1)
-    parser.add_argument("--angle_replay", "--angle-replay", help="A5 manifold.csv for D3/D4")
+    parser.add_argument("--max_angle", type=float, default=.35)
     args, sys.argv[1:] = parser.parse_known_args()
     cfg = base.load_cfg(base.args_parser(), algorithm_name="expert_manifold")
     cfg.update(vars(args))
-    if args.manifold_mode == "R5-B":
-        cfg.memory_decay = 1.
     base.run_experiment(cfg, ExpertManifold)
 
 

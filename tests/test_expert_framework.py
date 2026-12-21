@@ -13,7 +13,6 @@ sys.path.insert(0, str(ROOT / "algorithms"))
 
 import base
 from expert_craft import ExpertCRAFT
-from fedavg import FedAvg
 from expert_fedavg import ExpertFedAvg
 from expert_joint_craft import ExpertJointCRAFT
 
@@ -27,9 +26,9 @@ def config(name, override=None):
 def test_expert_framework():
     torch.set_num_threads(1)
     torch.manual_seed(77)
-    settings = config("fedavg")
+    settings = config("expert_fedavg")
     assert settings.shared_step_policy == "unified"
-    assert config("fedavg", override=0.7).shared_server_lr == 0.7
+    assert config("expert_fedavg", override=0.7).shared_server_lr == 0.7
     settings.update(dict(dim=24, num_heads=4, num_classes=10, m=3, device="cpu",
                     sample_weights=[0.2, 0.5, 0.3]))
     initial = base.build_switch_vit(settings)
@@ -46,7 +45,7 @@ def test_expert_framework():
         model = copy.deepcopy(initial)
         return cls(cfg, model), SimpleNamespace(model=model, state=model.state_dict(), cfg=cfg)
 
-    for cls in (FedAvg, ExpertFedAvg, ExpertCRAFT, ExpertJointCRAFT):
+    for cls in (ExpertFedAvg, ExpertCRAFT, ExpertJointCRAFT):
         for policy in ("legacy", "unified"):
             alg, server = make(cls, policy)
             alg.aggregate(server, uploads)
@@ -55,7 +54,7 @@ def test_expert_framework():
             for key, value in server.state.items():
                 if not base.EXPERT_PARAM_PATTERN.match(key):
                     assert torch.equal(value, expected[shared][key]), key
-                elif cls in (FedAvg, ExpertFedAvg):
+                elif cls is ExpertFedAvg:
                     assert torch.equal(value, expected[0.1][key]), key
 
     settings.log_expert_dispatch = False
@@ -86,3 +85,26 @@ def test_expert_framework():
 if __name__ == "__main__":
     test_expert_framework()
     print("PASS: legacy and unified steps, activation count selection, per-group history")
+
+
+def test_readme_training_commands(monkeypatch):
+    """Check the documented settings without downloading data or starting training."""
+    import importlib
+    import shlex
+
+    monkeypatch.chdir(ROOT)
+    runs = {}
+    monkeypatch.setattr(base, "run_experiment", lambda cfg, builder: runs.update({cfg.alg: cfg}))
+    for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines():
+        if line.startswith("python -u algorithms/"):
+            argv = shlex.split(line)[2:]
+            monkeypatch.setattr(sys, "argv", argv)
+            importlib.import_module(Path(argv[0]).stem).main()
+    assert set(runs) == {"expert_manifold", "expert_craft", "expert_fedavg", "expert_joint_craft"}
+    for cfg in runs.values():
+        assert (cfg.m, cfg.frac, cfg.seed, cfg.T) == (200, 20, 77, 500)
+        assert (cfg.server_lr, cfg.shared_server_lr, cfg.shared_step_policy) == (0.1, 1., "unified")
+        assert cfg.expert_rho_mode == "sample_count"
+    cfg = runs["expert_manifold"]
+    assert (cfg.manifold_mode, cfg.history_window, cfg.memory_decay, cfg.max_angle) == (
+        "R5-C", 10, .9, .35)
