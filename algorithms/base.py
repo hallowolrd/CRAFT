@@ -60,7 +60,7 @@ DEFAULT_CONFIG = {
     "input_size": 32,
     "patch_size": 4,
     "in_chans": 3,
-    "dim": 256,
+    "dim": 128,
     "depth": 6,
     "num_heads": 4,
     "mlp_ratio": 4.0,
@@ -372,6 +372,7 @@ def args_parser():
     args.add_argument("--partition", type=str, help="data partition: iid or dir (dirichlet)")
     args.add_argument("--dir_alpha", type=float, help="Dirichlet alpha for non-iid splits")
     args.add_argument("--balance", type=str2bool, help="balance dataset separation")
+    args.add_argument("--dim", type=int, help="Switch ViT hidden width (default 128, previously 256)")
     args.add_argument("--model", type=str, help="name of the model")
     args.add_argument("--tag", type=str, help="tag for saving")
     args.add_argument("--debug", type=str2bool, help="debug mode")
@@ -962,9 +963,11 @@ class SwitchViT(nn.Module):
         img_size = int(getattr(cfg, "input_size", 32))
         patch_size = int(getattr(cfg, "patch_size", 4))
         in_chans = int(getattr(cfg, "in_chans", 3))
-        dim = int(getattr(cfg, "dim", 256))
+        dim = int(getattr(cfg, "dim", DEFAULT_CONFIG["dim"]))
         depth = int(getattr(cfg, "depth", 6))
         num_heads = int(getattr(cfg, "num_heads", 4))
+        if dim <= 0 or num_heads <= 0 or dim % num_heads:
+            raise ValueError("dim and num_heads must be positive, with dim divisible by num_heads")
         mlp_ratio = float(getattr(cfg, "mlp_ratio", 4.0))
         num_experts = int(getattr(cfg, "num_experts", 4))
         top_k = int(getattr(cfg, "top_k", 2))

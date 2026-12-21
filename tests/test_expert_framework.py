@@ -101,9 +101,25 @@ def test_readme_training_commands(monkeypatch):
             importlib.import_module(Path(argv[0]).stem).main()
     assert set(runs) == {"expert_manifold", "expert_craft", "expert_fedavg", "expert_joint_craft"}
     for cfg in runs.values():
+        assert cfg.dim == 128
         assert (cfg.m, cfg.frac, cfg.seed, cfg.T) == (200, 20, 77, 500)
         assert (cfg.server_lr, cfg.shared_server_lr, cfg.shared_step_policy) == (0.1, 1., "unified")
         assert cfg.expert_rho_mode == "sample_count"
     cfg = runs["expert_manifold"]
     assert (cfg.manifold_mode, cfg.history_window, cfg.memory_decay, cfg.max_angle) == (
         "R5-C", 10, .9, .35)
+
+
+def test_switch_vit_default_and_legacy_width(monkeypatch):
+    for flags, width in [([], 128), (["--dim", "256"], 256)]:
+        monkeypatch.setattr(sys, "argv", ["expert_craft.py", *flags])
+        cfg = base.load_cfg(base.args_parser(), algorithm_name="expert_craft")
+        cfg.num_classes = 10
+        model = base.build_switch_vit(cfg)
+        assert cfg.dim == width
+        assert model.patch_embed.out_channels == width
+        assert len(model.moe_layers()) == 3
+        for moe in model.moe_layers():
+            assert len(moe.experts) == 4 and moe.top_k == 2
+            assert moe.experts[0].fc1.out_features == 4 * width
+        assert model(torch.randn(2, 3, 32, 32)).shape == (2, 10)

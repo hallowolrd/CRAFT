@@ -3,7 +3,7 @@
 Aggregation rule:
 
   * the 12 expert FFNs (blocks 2/4/6 x 4 experts, each contributing ``fc1`` and
-    ``fc2`` weight/bias -> 24 CRAFT layer groups, 6,306,816 parameters) are
+    ``fc2`` weight/bias -> 24 CRAFT layer groups, 1,580,544 parameters at dim=128) are
     aggregated with the original CRAFT solver and server step 0.1;
   * every other tensor (router, attention, dense FFN, LayerNorm, patch
     embedding, CLS token, position embedding, classifier) is aggregated with

@@ -2,6 +2,8 @@
 
 在 `manifold` 分支运行 CIFAR-10 联邦学习实验。主方法是 HERA（A6 / R5-C）。所有训练命令均在仓库根目录执行，无需额外的 YAML 配置文件。
 
+Switch ViT 默认隐藏维度为 128，FFN 隐藏维度为 512。复现原有实验时，将下方命令中的 `--dim 128` 换成 `--dim 256`，并用不同的 `--run_name` 区分结果，例如 `A6_d256`。同一组算法对比请保持维度一致，运行后可在 `config_used.yaml` 中核对 `dim`。
+
 ## 1. 准备环境
 
 首次获取项目时执行以下命令。已有本地仓库时，直接进入项目根目录并切换到 `manifold` 分支。
@@ -29,7 +31,7 @@ python -m pytest -q tests
 复制下面一条命令即可按常用配置训练。首次运行的结果保存在 `outputs/A6/`。
 
 ```bash
-python -u algorithms/expert_manifold.py --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --history_window 10 --memory_decay 0.9 --max_angle 0.35 --run_name A6
+python -u algorithms/expert_manifold.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --history_window 10 --memory_decay 0.9 --max_angle 0.35 --run_name A6
 ```
 
 ## 3. 启动对比实验
@@ -41,7 +43,7 @@ python -u algorithms/expert_manifold.py --m 200 --frac 20 --T 500 --seed 77 --se
 每个专家的 FC1 和 FC2 分别执行 CRAFT 聚合。
 
 ```bash
-python -u algorithms/expert_craft.py --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name B0
+python -u algorithms/expert_craft.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name B0
 ```
 
 ### ExpertFedAvg
@@ -49,7 +51,7 @@ python -u algorithms/expert_craft.py --m 200 --frac 20 --T 500 --seed 77 --serve
 按客户端样本量加权平均专家更新。下面的对照实验使用专家步长 0.1，若要运行全步长 FedAvg，将 `--server_lr` 改为 `1.0`。
 
 ```bash
-python -u algorithms/expert_fedavg.py --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertFedAvg
+python -u algorithms/expert_fedavg.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertFedAvg
 ```
 
 ### ExpertJointCRAFT
@@ -57,7 +59,7 @@ python -u algorithms/expert_fedavg.py --m 200 --frac 20 --T 500 --seed 77 --serv
 将同一专家的 FC1 和 FC2 合并后执行 CRAFT 聚合。
 
 ```bash
-python -u algorithms/expert_joint_craft.py --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertJointCRAFT
+python -u algorithms/expert_joint_craft.py --dim 128 --m 200 --frac 20 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertJointCRAFT
 ```
 
 ## 4. 查看实验结果
@@ -91,7 +93,7 @@ python -u algorithms/expert_joint_craft.py --m 200 --frac 20 --T 500 --seed 77 -
 | 专家步长 / 共享步长 | `server_lr` / `shared_server_lr` | 0.1 / 1.0 |
 | 共享步长策略 / 专家权重依据 | `shared_step_policy` / `expert_rho_mode` | `unified` / `sample_count` |
 | 模型 / 输入尺寸 / 图像块尺寸 | `model` / `input_size` / `patch_size` | Switch ViT / 32 × 32 / 4 × 4 |
-| 隐藏维度 / 层数 / 注意力头数 | `dim` / `depth` / `num_heads` | 256 / 6 / 4 |
+| 隐藏维度 / 层数 / 注意力头数 | `dim` / `depth` / `num_heads` | 128 / 6 / 4 |
 | MoE 层 | `moe_layers` | [1, 3, 5]，对应第 2、4、6 层 |
 | 每层专家数 / 路由 | `num_experts` / `top_k` | 每层 4 个，共 12 个专家，每个 token 选择 2 个 |
 | 容量限制 / 丢弃 token / 负载均衡损失 | `capacity_factor` / `token_dropping` / `aux_loss_coef` | 0.0 / false / 0.0，均关闭 |

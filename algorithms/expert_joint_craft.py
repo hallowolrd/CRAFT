@@ -17,7 +17,7 @@ concatenated into a single joint update vector
     [fc1.weight, fc1.bias, fc2.weight, fc2.bias]
 
 and projected together as one group (3 blocks x 4 experts = 12 CRAFT groups,
-525,568 parameters each at dim=256).  This tests whether resolving conflicts
+131,712 parameters each at dim=128).  This tests whether resolving conflicts
 for the expert *as a whole function* beats resolving them per linear layer.
 """
 
