@@ -173,6 +173,12 @@ def load_cfg(arg, algorithm_name=None):
     if text:
         preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522)
     cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, overrides)
+    if text:
+        cfg.embedding_dim = cfg.get("embedding_dim", cfg.dim)
+        if type(cfg.embedding_dim) is not int or cfg.embedding_dim <= 0:
+            raise ValueError("embedding_dim must be a positive integer")
+    elif "embedding_dim" in overrides:
+        raise ValueError("embedding_dim only applies to text datasets")
     cfg.dataset, cfg.optimizer = name, optimizer
     cfg.num_classes = DATASETS[name][0]
     if str(cfg.model).lower().replace("_", "") != model.replace("_", ""):
@@ -385,6 +391,7 @@ def args_parser():
     args.add_argument("--partition", type=str, help="data partition: iid or dir (dirichlet)")
     args.add_argument("--dir_alpha", type=float, help="Dirichlet alpha for non-iid splits")
     args.add_argument("--balance", type=str2bool, help="balance dataset separation")
+    args.add_argument("--embedding_dim", type=int, help="Text embedding width (defaults to dim)")
     args.add_argument("--dim", type=int, help="Switch ViT hidden width (default 128, previously 256)")
     args.add_argument("--model", type=str, help="name of the model")
     args.add_argument("--tag", type=str, help="tag for saving")
@@ -1132,7 +1139,9 @@ class SwitchTransformer(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         dim = cfg.dim
-        self.embedding = nn.Embedding(cfg.vocab_size, dim, padding_idx=0)
+        width = getattr(cfg, "embedding_dim", dim)
+        self.embedding = nn.Embedding(cfg.vocab_size, width, padding_idx=0)
+        self.embedding_proj = nn.Linear(width, dim, bias=False) if width != dim else nn.Identity()
         self.pos_embed = nn.Parameter(torch.zeros(1, cfg.max_length, dim))
         self.blocks = nn.ModuleList([
             Block(dim, cfg.num_heads, int(dim * cfg.mlp_ratio), i in cfg.moe_layers,
@@ -1141,6 +1150,9 @@ class SwitchTransformer(nn.Module):
         self.norm = nn.LayerNorm(dim)
         self.head = nn.Linear(dim, cfg.num_classes)
         self.apply(_init_module)
+        if width != dim:
+            # Preserve token scale relative to the additive positional embedding.
+            nn.init.normal_(self.embedding_proj.weight, std=width ** -0.5)
         nn.init.trunc_normal_(self.embedding.weight, std=0.02)
         with torch.no_grad():
             self.embedding.weight[0].zero_()
@@ -1148,7 +1160,7 @@ class SwitchTransformer(nn.Module):
 
     def forward(self, ids):
         padding_mask = ids.eq(0)
-        x = self.embedding(ids) + self.pos_embed[:, :ids.size(1)]
+        x = self.embedding_proj(self.embedding(ids)) + self.pos_embed[:, :ids.size(1)]
         for block in self.blocks:
             x = block(x, padding_mask)
         return self.head(self.norm(x[:, 0]))

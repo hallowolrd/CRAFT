@@ -74,9 +74,11 @@ def test_padding_does_not_route_or_change_cls():
 
 
 @pytest.mark.parametrize("algorithm", [ExpertFedAvg, ExpertCRAFT, ExpertJointCRAFT, ExpertManifold])
-def test_text_federated_round(algorithm):
+@pytest.mark.parametrize("factorized", [False, True])
+def test_text_federated_round(algorithm, factorized):
     torch.set_num_threads(1)
-    cfg = settings("sst2", dim=16, m=2, frac=2)
+    extra = dict(embedding_dim=8, optimizer="sgd") if factorized else {}
+    cfg = settings("sst2", dim=16, m=2, frac=2, **extra)
     cfg.vocab_size = 128
     cfg.sample_weights = [.5, .5]
     train = [(torch.tensor([101, i + 1, 102] + [102] * (i % 2)), i % 2) for i in range(4)]
@@ -85,7 +87,7 @@ def test_text_federated_round(algorithm):
     model.loss = base.get_loss_func(cfg)
     server = SimpleNamespace(model=model, state=model.state_dict(), cfg=cfg)
     alg = algorithm(cfg, model)
-    assert isinstance(base.init_optimizer(cfg, model, 0), torch.optim.AdamW)
+    assert isinstance(base.init_optimizer(cfg, model, 0), torch.optim.SGD if factorized else torch.optim.AdamW)
     clients = base.Clients(cfg, data)
     uploads = clients.local_update(model, [0, 1], 0)
     expected = base.sample_weighted_fedavg_state(
@@ -93,6 +95,10 @@ def test_text_federated_round(algorithm):
     alg.aggregate(server, uploads)
     assert len(alg.expert_group_ids) == (12 if algorithm == ExpertJointCRAFT else 24)
     assert torch.equal(expected["embedding.weight"], server.state["embedding.weight"])
+    if factorized:
+        assert torch.equal(expected["embedding_proj.weight"], server.state["embedding_proj.weight"])
+    else:
+        assert "embedding_proj.weight" not in server.state
     assert torch.isfinite(model(train[0][0].unsqueeze(0))).all()
 
 
@@ -151,3 +157,15 @@ def test_glue_sst2_splits(monkeypatch, tmp_path):
     assert train.labels.tolist() == [0, 1, 0]
     assert evaluation.labels.tolist() == [1, 1]
     assert cfg.server_eval_split == "validation"
+
+
+def test_agnews_e32():
+    path = Path(__file__).resolve().parents[1] / "cfgs/agnews_e32_sgd.yaml"
+    cfg = settings("agnews", cfg=str(path))
+    model = base.SwitchTransformer(cfg)
+    assert model.embedding.weight.shape == (30522, 32)
+    assert model.embedding_proj.weight.shape == (128, 32)
+    assert sum(p.numel() for p in model.parameters()) == 3374544
+    assert (cfg.optimizer, cfg.lr, cfg.lr_decay) == ("sgd", .005, .999)
+    with pytest.raises(ValueError, match="embedding_dim"):
+        settings("agnews", embedding_dim=0)
