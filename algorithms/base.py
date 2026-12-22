@@ -975,6 +975,7 @@ class MoEFFN(nn.Module):
             [DenseFFN(dim, hidden_dim) for _ in range(num_experts)]
         )
         # Diagnostics filled in by forward(); not part of the parameter set.
+        self.route_mass = None  # Optional local statistic, never a model buffer.
         self.last_token_count = 0
         self.last_dispatch_count = 0
         # Per-expert dispatch counters for the activation-frequency rho variant.
@@ -1005,6 +1006,8 @@ class MoEFFN(nn.Module):
             b_idx, n_idx = token_mask.nonzero(as_tuple=True)
             # Raw softmax probability of this expert for the routed tokens.
             weights = (topk_prob * selected.to(topk_prob.dtype)).sum(dim=-1)[b_idx, n_idx]
+            if self.route_mass is not None:
+                self.route_mass[expert_id].add_(weights.detach().sum(dtype=torch.float32))
             tokens = x[b_idx, n_idx]
             expert_out = self.experts[expert_id](tokens) * weights.unsqueeze(-1)
             out = out.index_put((b_idx, n_idx), expert_out, accumulate=True)
@@ -1326,11 +1329,18 @@ class Clients:
         if collect_activation:
             res_clients["expert_token_counts"] = {}
 
+        collect_mass = getattr(self.cfg, "collect_route_mass", False)
+        if collect_mass:
+            res_clients["expert_route_mass"] = {}
+
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
             if collect_activation:
                 enable_dispatch_counting(model_i, True)
+            if collect_mass:
+                for layer in model_i.moe_layers():
+                    layer.route_mass = torch.zeros(layer.num_experts, device=self.device)
             dataset_i = DatasetSplit(self.datasets, client_i)
             data_loader = init_data_loader(self.cfg, dataset_i)
             optimizer = init_optimizer(self.cfg, model_i, round_t)
@@ -1355,6 +1365,11 @@ class Clients:
                 # upload and never enter the state dict or a checkpoint.
                 res_clients["expert_token_counts"][client_i] = collect_layer_token_counts(model_i)
                 enable_dispatch_counting(model_i, False)
+            if collect_mass:
+                res_clients["expert_route_mass"][client_i] = {
+                    i: block.ffn.route_mass.tolist() for i, block in enumerate(model_i.blocks)
+                    if isinstance(block.ffn, MoEFFN)
+                }
             res_clients["models"][client_i] = model_i.state_dict()
             if train_seen > 0:
                 res_clients["client_train_metrics"][client_i] = {
@@ -2473,6 +2488,7 @@ class ExpertContext:
     normalize_weights: bool
     previous_update: Optional[torch.Tensor]
     token_counts: Optional[dict]
+    route_mass: Optional[dict] = None
 
 
 class ExpertAggregator(CRAFTBase):
@@ -2634,6 +2650,7 @@ class ExpertAggregator(CRAFTBase):
                 normalize_weights=normalize_rho,
                 previous_update=self.previous_expert_updates.get(key),
                 token_counts=res_clients.get("expert_token_counts"),
+                route_mass=res_clients.get("expert_route_mass"),
             ))
             if layer_update.shape != (group_client_updates.size(1),):
                 raise ValueError(f"Invalid update shape for {key}: {layer_update.shape}")

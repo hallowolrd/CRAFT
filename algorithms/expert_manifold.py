@@ -173,10 +173,14 @@ class ExpertManifold(ExpertCRAFT):
         self.rows.append(row)
         return d
 
-    def _absent(self, last, selected, like):
+    def _history_mass(self, ctx, bank):
+        return self.sample_mass
+
+    def _absent(self, last, selected, like, mass=None):
+        mass = self.sample_mass if mass is None else mass
         ages = {i: self.round_id - t for i, t in sorted(last.items())
                 if i not in selected and t >= 0 and 1 <= self.round_id - t <= self.window}
-        weights = like.new_tensor([self.sample_mass[i]*self.decay**age for i, age in ages.items()])
+        weights = like.new_tensor([mass[i]*self.decay**age for i, age in ages.items()])
         if not len(ages) or weights.sum() <= 0:
             return [], weights, None
         weights = weights / weights.sum()
@@ -185,10 +189,11 @@ class ExpertManifold(ExpertCRAFT):
     def aggregate_expert(self, ctx):
         key = ctx.group_key
         sphere, d, row = self._start(key, ctx.client_updates, ctx.weights, ctx.client_ids)
+        bank = self.banks[key]
+        mass = self._history_mass(ctx, bank)
         row["requested_angle"] = self.cap
         if row["status"] == "ok":
-            bank = self.banks[key]
-            ids, weights, age = self._absent(bank.last, ctx.client_ids, d)
+            ids, weights, age = self._absent(bank.last, ctx.client_ids, d, mass)
             row.update(cached=len(ids), history_age=age)
             history = F.normalize(bank.read(ids, d), dim=1) if ids else None
             if history is None:
@@ -222,15 +227,15 @@ class ExpertManifold(ExpertCRAFT):
         write_rows(folder, "manifold.csv", self.rows)
 
 
-def main():
+def main(algorithm_name="expert_manifold", aggregator=ExpertManifold):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--history_window", type=int, default=10)
     parser.add_argument("--memory_decay", type=float, default=.9)
     parser.add_argument("--max_angle", type=float, default=.35)
     args, sys.argv[1:] = parser.parse_known_args()
-    cfg = base.load_cfg(base.args_parser(), algorithm_name="expert_manifold")
+    cfg = base.load_cfg(base.args_parser(), algorithm_name=algorithm_name)
     cfg.update(vars(args))
-    base.run_experiment(cfg, ExpertManifold)
+    base.run_experiment(cfg, aggregator)
 
 
 if __name__ == "__main__":
