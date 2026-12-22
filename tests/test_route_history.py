@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "algorithms"))
 import base
 from expert_e2 import ExpertE2
 from expert_e3 import ExpertE3
+from expert_e4 import ExpertE4
 from expert_manifold import ExpertManifold
 
 
@@ -25,7 +26,7 @@ def test_route_mass_uses_raw_selected_probabilities():
     assert not layer.route_mass.requires_grad
 
 
-@pytest.mark.parametrize("builder,groups", [(ExpertManifold, 24), (ExpertE2, 24), (ExpertE3, 12)])
+@pytest.mark.parametrize("builder,groups", [(ExpertManifold, 24), (ExpertE2, 24), (ExpertE3, 12), (ExpertE4, 12)])
 @pytest.mark.parametrize("text", [False, True])
 def test_route_aggregation(builder, groups, text):
     torch.manual_seed(77)
@@ -39,6 +40,9 @@ def test_route_aggregation(builder, groups, text):
     server = SimpleNamespace(model=model, state=model.state_dict(), cfg=cfg)
     agg = builder(cfg, model)
     assert len(agg.expert_group_ids) == groups
+    if builder is ExpertE4:
+        cfg.log_expert_dispatch = False
+        cfg.algorithm_needs_activation_counts = agg.requires_activation_counts
     data = torch.randint(1, 20, (8, 8)) if text else torch.randn(8, 3, 8, 8)
     clients = base.Clients(cfg, {"train": list(zip(data, torch.arange(8) % 2)),
                                  "split_dict": {i: [2*i, 2*i+1] for i in range(4)}})
@@ -51,11 +55,19 @@ def test_route_aggregation(builder, groups, text):
         if builder is ExpertManifold:
             assert "expert_route_mass" not in uploads
             continue
+        if builder is ExpertE4:
+            assert "expert_route_mass" not in uploads
+            stats = uploads["expert_token_counts"]
+            for cid in ids:
+                for counts in stats[cid].values():
+                    assert sum(counts) == 2 * (8 if text else 5) * cfg.top_k
+        else:
+            stats = uploads["expert_route_mass"]
         for key, bank in agg.banks.items():
             block, expert = base.parse_expert_group_key(key)
             assert set(agg.route_history[key]) == set(bank.last)
             for cid in set(ids) & set(bank.last):
-                assert agg.route_history[key][cid] == uploads["expert_route_mass"][cid][block][expert]
+                assert agg.route_history[key][cid] == stats[cid][block][expert]
         if t:
             assert any(row["cached"] for row in agg.rows)
 
@@ -73,7 +85,7 @@ def test_history_mass_tracks_direction_and_decay():
     torch.testing.assert_close(weights, torch.tensor([2/3, 1/3]))
 
 
-@pytest.mark.parametrize("builder", [ExpertE2, ExpertE3])
+@pytest.mark.parametrize("builder", [ExpertE2, ExpertE3, ExpertE4])
 def test_alignment_uses_active_route_mass(builder):
     cfg = SimpleNamespace(dim=8, num_classes=2, input_size=8, seed=77,
                           sample_weights=[.25] * 4)
@@ -86,10 +98,15 @@ def test_alignment_uses_active_route_mass(builder):
                                                             [0., 0., 0.],
                                                             [0., 2., 0.]]),
         weights=torch.ones(3) / 3, normalize_weights=True,
-        previous_update=None, token_counts=None,
+        previous_update=None, token_counts={2: {1: [1, 3]}, 0: {1: [1, 100]}, 3: {1: [1, 7]}},
         route_mass={2: {1: [1., 9.]}, 0: {1: [1., 100.]}, 3: {1: [1., 1.]}},
     )
     update = agg.aggregate_expert(ctx)
+    if builder is ExpertE4:
+        torch.testing.assert_close(update[:2], torch.tensor([.3, .7]))
+        assert agg.route_history[ctx.group_key] == {2: 3, 3: 7}
+        assert cfg.effective_expert_rho_mode == "activation_count"
+        return
     torch.testing.assert_close(update[:2], torch.tensor([.9, .1]))
     assert cfg.effective_expert_rho_mode == "route_mass"
     for blocks in ctx.route_mass.values():

@@ -65,6 +65,14 @@ python -u algorithms/expert_e3.py --dataset cifar10 --shared_server_lr 1.0
 
 E2 分别优化 FC1、FC2（默认 24 组）。E3 将同一专家的 FC1、FC2 权重和偏置拼接，联合对齐并在同一个球面上修正（默认 12 组）。两者的共享参数均采用样本量加权 FedAvg。客户端对每个专家累加实际选中 token 的原始 softmax 权重，随更新上传。当前轮对齐目标按对应专家的路由量在非零更新客户端间归一化，若总量为零则使用均匀权重。配置中的 `effective_expert_rho_mode=route_mass` 标识此版本。服务器用历史方向对应的路由权重总和乘以时间衰减系数的轮龄次幂，再在有效历史客户端间归一化。默认窗口 10 轮，衰减系数 0.9，最大角度 0.35 弧度。无有效历史权重时跳过修正。
 
+### 按专家路由次数加权（E4）
+
+```bash
+python -u algorithms/expert_e4.py --dataset cifar10 --shared_server_lr 1.0
+```
+
+E4 沿用 E3 的完整专家分组。当前轮对齐和历史冲突加权均使用各客户端对该专家的 token 派发次数（`effective_expert_rho_mode=activation_count`）。每个有效 token 给 Top-2 选中的两个专家各贡献 1 次。历史次数仍按轮龄衰减，模型前向传播仍使用原始门控权重。共享参数继续按样本量聚合。
+
 ## 3. 启动对比实验
 
 以下为 CIFAR-10 示例。其他数据集直接替换 `--dataset` 和 `--run_name`，保留相同的聚合步长。请保留 `--shared_server_lr 1.0`，该参数会启用统一的共享步长，确保四种算法对路由器和其他共享参数采用相同的按样本量加权的 FedAvg 更新。
