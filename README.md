@@ -56,14 +56,14 @@ python -u algorithms/expert_manifold.py --dataset sst5 --shared_server_lr 1.0 --
 - 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
 - `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
 
-### 路由加权的历史冲突优化（E2、E3）
+### 路由加权的当前轮对齐与历史冲突优化（E2、E3）
 
 ```bash
 python -u algorithms/expert_e2.py --dataset cifar10 --shared_server_lr 1.0
 python -u algorithms/expert_e3.py --dataset cifar10 --shared_server_lr 1.0
 ```
 
-E2 分别优化 FC1、FC2（默认 24 组）。E3 将同一专家的 FC1、FC2 权重和偏置拼接，联合对齐并在同一个球面上修正（默认 12 组）。两者均保持共享参数 FedAvg 和当前轮样本量加权。客户端对每个专家累加实际选中 token 的原始 softmax 权重，随更新上传。服务器用历史方向对应的路由权重总和乘以时间衰减系数的轮龄次幂，再在有效历史客户端间归一化。默认窗口 10 轮，衰减系数 0.9，最大角度 0.35 弧度。无有效历史权重时跳过修正。
+E2 分别优化 FC1、FC2（默认 24 组）。E3 将同一专家的 FC1、FC2 权重和偏置拼接，联合对齐并在同一个球面上修正（默认 12 组）。两者的共享参数均采用样本量加权 FedAvg。客户端对每个专家累加实际选中 token 的原始 softmax 权重，随更新上传。当前轮对齐目标按对应专家的路由量在非零更新客户端间归一化，若总量为零则使用均匀权重。配置中的 `effective_expert_rho_mode=route_mass` 标识此版本。服务器用历史方向对应的路由权重总和乘以时间衰减系数的轮龄次幂，再在有效历史客户端间归一化。默认窗口 10 轮，衰减系数 0.9，最大角度 0.35 弧度。无有效历史权重时跳过修正。
 
 ## 3. 启动对比实验
 

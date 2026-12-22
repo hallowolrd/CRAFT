@@ -71,3 +71,28 @@ def test_history_mass_tracks_direction_and_decay():
     ids, weights, _ = agg._absent(bank.last, [2], torch.empty(1), mass)
     assert ids == [0, 1]
     torch.testing.assert_close(weights, torch.tensor([2/3, 1/3]))
+
+
+@pytest.mark.parametrize("builder", [ExpertE2, ExpertE3])
+def test_alignment_uses_active_route_mass(builder):
+    cfg = SimpleNamespace(dim=8, num_classes=2, input_size=8, seed=77,
+                          sample_weights=[.25] * 4)
+    agg = builder(cfg, base.SwitchViT(cfg))
+    agg.rows = []
+    ctx = base.ExpertContext(
+        round_id=0, group_key="blocks.1.ffn.experts.1.fc1",
+        block_id=1, expert_id=1, fc_name="fc1", client_ids=(2, 0, 3),
+        previous_client_ids=(), client_updates=torch.tensor([[1., 0., 0.],
+                                                            [0., 0., 0.],
+                                                            [0., 2., 0.]]),
+        weights=torch.ones(3) / 3, normalize_weights=True,
+        previous_update=None, token_counts=None,
+        route_mass={2: {1: [1., 9.]}, 0: {1: [1., 100.]}, 3: {1: [1., 1.]}},
+    )
+    update = agg.aggregate_expert(ctx)
+    torch.testing.assert_close(update[:2], torch.tensor([.9, .1]))
+    assert cfg.effective_expert_rho_mode == "route_mass"
+    for blocks in ctx.route_mass.values():
+        blocks[1][1] = 0.
+    update = agg.aggregate_expert(ctx)
+    torch.testing.assert_close(update[:2], torch.tensor([.5, .5]))
