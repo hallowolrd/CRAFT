@@ -975,6 +975,9 @@ class MoEFFN(nn.Module):
             [DenseFFN(dim, hidden_dim) for _ in range(num_experts)]
         )
         # Diagnostics filled in by forward(); not part of the parameter set.
+        self.packed_cls = None
+        self.route_mode = "all"
+        self.route_pairs = None
         self.route_mass = None  # Optional local statistic, never a model buffer.
         self.last_token_count = 0
         self.last_dispatch_count = 0
@@ -996,6 +999,11 @@ class MoEFFN(nn.Module):
         probs = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
         topk_prob, topk_idx = torch.topk(probs, self.top_k, dim=-1)
 
+        if self.route_pairs is not None:
+            pair = topk_idx.reshape(-1, 2)
+            self.route_pairs.index_put_(
+                (pair[:, 0], pair[:, 1]), self.route_pairs.new_ones(len(pair)), accumulate=True
+            )
         out = x.new_zeros(x.shape)
         dispatched = 0
         for expert_id in range(self.num_experts):
@@ -1006,8 +1014,13 @@ class MoEFFN(nn.Module):
             b_idx, n_idx = token_mask.nonzero(as_tuple=True)
             # Raw softmax probability of this expert for the routed tokens.
             weights = (topk_prob * selected.to(topk_prob.dtype)).sum(dim=-1)[b_idx, n_idx]
-            if self.route_mass is not None:
-                self.route_mass[expert_id].add_(weights.detach().sum(dtype=torch.float32))
+            if self.route_mass is not None and self.route_mode != "gradient":
+                mass = weights.detach()
+                if self.route_mode == "cls":
+                    # Text tokens are packed into a single sequence before dispatch.
+                    mask = self.packed_cls[n_idx] if self.packed_cls is not None else n_idx.eq(0)
+                    mass = mass[mask]
+                self.route_mass[expert_id].add_(mass.sum(dtype=torch.float32))
             tokens = x[b_idx, n_idx]
             expert_out = self.experts[expert_id](tokens) * weights.unsqueeze(-1)
             out = out.index_put((b_idx, n_idx), expert_out, accumulate=True)
@@ -1015,6 +1028,16 @@ class MoEFFN(nn.Module):
             if self.collect_dispatch_counts:
                 self.expert_dispatch_counts[expert_id] += int(tokens.shape[0])
 
+        if self.route_mode == "gradient" and out.requires_grad:
+            gates = topk_prob.detach().float()
+
+            def collect_gradient(grad):
+                # Undo the mean over examples, including a smaller final batch.
+                strength = grad.detach().float().norm(dim=-1) * self.route_batch_size
+                contribution = gates * strength.unsqueeze(-1)
+                self.route_mass.scatter_add_(0, topk_idx.flatten(), contribution.flatten())
+
+            out.register_hook(collect_gradient)
         self.last_token_count = int(batch * num_tokens)
         self.last_dispatch_count = dispatched
         return out
@@ -1056,6 +1079,8 @@ class Block(nn.Module):
             valid = ~padding_mask
             tokens = self.norm2(x[valid]).unsqueeze(0)
             update = torch.zeros_like(x)
+            if isinstance(self.ffn, MoEFFN) and self.ffn.route_mode == "cls":
+                self.ffn.packed_cls = valid.nonzero(as_tuple=True)[1].eq(0)
             update[valid] = self.ffn(tokens).squeeze(0)
             return x + update
 
@@ -1333,6 +1358,9 @@ class Clients:
         if collect_mass:
             res_clients["expert_route_mass"] = {}
 
+        collect_pairs = getattr(self.cfg, "collect_route_pairs", False)
+        if collect_pairs:
+            res_clients["expert_pairs"] = {}
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
@@ -1341,6 +1369,12 @@ class Clients:
             if collect_mass:
                 for layer in model_i.moe_layers():
                     layer.route_mass = torch.zeros(layer.num_experts, device=self.device)
+                    mode = getattr(self.cfg, "route_mode", "all")
+                    if mode == "gradient" or (mode == "cls" and layer is model_i.blocks[-1].ffn):
+                        layer.route_mode = mode
+                    if collect_pairs:
+                        layer.route_pairs = torch.zeros(layer.num_experts, layer.num_experts,
+                                                        device=self.device, dtype=torch.long)
             dataset_i = DatasetSplit(self.datasets, client_i)
             data_loader = init_data_loader(self.cfg, dataset_i)
             optimizer = init_optimizer(self.cfg, model_i, round_t)
@@ -1351,6 +1385,9 @@ class Clients:
                 for batch in data_loader:
                     data, labels = move_batch_to_device(batch, self.device)
                     model_i.zero_grad()
+                    if getattr(self.cfg, "route_mode", "all") == "gradient":
+                        for layer in model_i.moe_layers():
+                            layer.route_batch_size = labels.shape[0]
                     pred = model_i(data)
                     loss = model_i.loss(pred, labels)
                     with torch.no_grad():
@@ -1369,6 +1406,11 @@ class Clients:
                 res_clients["expert_route_mass"][client_i] = {
                     i: block.ffn.route_mass.tolist() for i, block in enumerate(model_i.blocks)
                     if isinstance(block.ffn, MoEFFN)
+                }
+            if collect_pairs:
+                res_clients["expert_pairs"][client_i] = {
+                    i: (block.ffn.route_pairs + block.ffn.route_pairs.T).cpu()
+                    for i, block in enumerate(model_i.blocks) if isinstance(block.ffn, MoEFFN)
                 }
             res_clients["models"][client_i] = model_i.state_dict()
             if train_seen > 0:

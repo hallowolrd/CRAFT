@@ -130,6 +130,13 @@ class ExpertManifold(ExpertCRAFT):
         self.banks = {}
         self.sample_mass = list(map(float, cfg.sample_weights))
 
+    def _make_sphere(self, key, U, rho, ids, prev):
+        h = self._normalized_reference_direction(prev, U.size(1), U)
+        return Sphere(U, rho, h)
+
+    def _step(self, sphere, history, weights, row):
+        return independent_step(sphere, history, weights, self.cap)
+
     def _start(self, key, g, weights, ids):
         lengths = g.norm(dim=1)
         if not torch.isfinite(lengths).all():
@@ -152,8 +159,7 @@ class ExpertManifold(ExpertCRAFT):
         if len(U) < 2:
             row["status"] = "bypass"
             return None, self._solve_layer_group_update(g, weights, prev), row
-        h = self._normalized_reference_direction(prev, g.size(1), g)
-        sphere = Sphere(U, self._normalize_client_weights(weights[active]), h)
+        sphere = self._make_sphere(key, U, self._normalize_client_weights(weights[active]), ids, prev)
         if sphere.radius <= EPS:
             row["status"] = "no_history"
         elif self.cap == 0:
@@ -199,7 +205,7 @@ class ExpertManifold(ExpertCRAFT):
             if history is None:
                 row["status"] = "no_cache"
             else:
-                d, angle, status, before, after = independent_step(sphere, history, weights, self.cap)
+                d, angle, status, before, after = self._step(sphere, history, weights, row)
                 row.update(status=status, rotation_angle=angle,
                            conflict_before=before, conflict_after=after)
                 if angle > 0:

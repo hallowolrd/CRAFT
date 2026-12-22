@@ -144,3 +144,34 @@ python -u algorithms/expert_joint_craft.py --dataset cifar10 --dim 128 --T 500 -
 | `history_window` | 10 | 最多使用过去 10 轮内的历史方向 |
 | `memory_decay` | 0.9 | 历史权重每过一轮乘以 0.9 |
 | `max_angle` | 0.35 | 最大旋转角度，单位为弧度 |
+
+## E2 模块替换与约束消融
+
+在仓库根目录选择单个变体。各变体均使用 E2 的 FC 分组和共享参数聚合，默认独立写入 outputs/expert_编号，重名自动追加版本号。E2 基准仍用 algorithms/expert_e2.py。
+
+```bash
+python -u algorithms/expert_ablation.py --variant B0 --dataset cifar10 --shared_server_lr 1.0
+```
+
+| --variant | 相对 E2 的变化 | 主要对照 |
+|---|---|---|
+| E5 | 当前和历史均使用 Top-K 激活次数 | E2、E4 |
+| E6 | 最后一个 Transformer block 的 MoE 仅累加分类位置的门控概率，其余层不变 | E2 |
+| E7 | 所有层累加选中门控概率乘以 MoE 组合输出处的任务梯度 L2 范数，按批大小抵消交叉熵均值缩放 | E2、E6 |
+| E8 | 用归一化的缺席客户端历史加权平均方向代替上一轮聚合参考 | E2 |
+| E9 | 用最小范数对齐点处的历史冲突负梯度单位方向代替上一轮参考 | E2、E8 |
+| E10 | E8 关闭球面修正 | E8 |
+| E11 | 衰减系数设为 1，保留历史窗口 | E2 |
+| E12 | 用 exp(-β JSD) 替代时间衰减 | E11 |
+| E13 | exp(-β JSD) 与时间衰减相乘 | E2、E12 |
+| B0 | 关闭球面修正，保留上一轮参考 | E2 |
+| B1 | 沿历史冲突的欧氏负梯度更新 | B0、B2 |
+| B2 | 沿投影到当前方向矩阵零空间的负梯度更新，不恢复范数 | B1、E2 |
+
+- E5–E7 的统计同步用于当前对齐及历史加权，不改变前向计算。E6 文本按每条序列原始第 0 位统计。E7 使用标准批均值交叉熵，无额外反向传播。
+- E8–E10 只读取本轮缺席且未过期的记录，不保留上一轮全局参考。空历史或参考退化时使用零参考，此时球面半径为零。所有变体均沿用 E2 对不足两个有效客户端的旁路规则。
+- E12、E13 要求 Top-2。按层汇总当轮所有参与客户端的无序专家对计数，比较当前轮和历史记录轮次对应专家的共同激活分布。JSD 用自然对数，任一侧无计数时惩罚因子为 1。--drift_beta 默认 1.0，设为 0 可关闭漂移惩罚。该统计同时受客户端采样和路由变化影响。
+- B1、B2 在本变体当轮状态上试算 E2 的回溯步，匹配其欧氏修正距离，E2 跳过时同步跳过。B2 使用 rtol=1e-6 的伪逆投影。匹配距离不保证损失下降，独立训练的轨迹也会分化。manifold.csv 中 match_angle、match_distance 为试算值，step_distance 为实际距离，rotation_angle 仅记录实际球面旋转。B0、E10 禁用修正时冲突字段为空。
+- 对照时固定数据划分、客户端采样和训练参数，比较相同种子最后 50 轮平均准确率。检查各组 projection_drift、norm_error、step_distance 和 status，特别关注零半径及跳过比例。
+
+运行 CPU 回归测试可使用 `OMP_NUM_THREADS=1 python -m pytest -q tests/test_route_history.py tests/test_expert_ablation.py`。
