@@ -105,6 +105,7 @@ SUPPORTED_ALGS = {
 DATASETS = {
     "cifar10": (10, 50000, 10000),
     "cifar100": (100, 50000, 10000),
+    "cinic10": (10, 180000, 90000),
     "agnews": (4, 120000, 7600),
     "sst2": (2, 67349, 872),
     "sst5": (5, 9645, 2210),
@@ -772,6 +773,81 @@ def _partition_train(cfg, client_train, server_test, min_total_samples_per_clien
     return dataset
 
 
+_CINIC_URL = "https://datashare.ed.ac.uk/server/api/core/bitstreams/e8e186cc-2688-48f1-aa5a-3fda1a43f8b6/content"
+_CINIC_SHA256 = "31b095acf6d75e25a9e028bae82a07a0f94ff6b00671be2802d34ac4efa81a9e"
+_CINIC_PER_CLASS = 9000
+_CINIC_SPLITS = ("train", "valid", "test")
+_CINIC_CLASSES = "airplane automobile bird cat deer dog frog horse ship truck".split()
+
+
+def _cinic_directory(root):
+    """Reuse local splits or publish a complete extraction atomically."""
+    import tarfile
+    import tempfile
+
+    root = Path(root)
+    target = root / "CINIC-10"
+    for directory in (target, root / "cinic10", root / "cinic-10", root):
+        if all((directory / s).is_dir() for s in _CINIC_SPLITS):
+            return directory
+    if target.exists():
+        raise ValueError(f"Incomplete CINIC-10 directory {target}. Expected train, valid and test.")
+
+    root.mkdir(parents=True, exist_ok=True)
+    archive = root / "CINIC-10.tar.gz"
+    with tempfile.TemporaryDirectory(dir=root, prefix=".cinic-") as tmp:
+        if not archive.exists():
+            download = Path(tmp) / archive.name
+            torch.hub.download_url_to_file(_CINIC_URL, str(download), hash_prefix=_CINIC_SHA256)
+            download.replace(archive)
+        else:
+            digest = hashlib.sha256()
+            with archive.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != _CINIC_SHA256:
+                raise ValueError(f"Unexpected contents of {archive}. Check the dataset cache.")
+
+        stage = Path(tmp) / "images"
+        for split in _CINIC_SPLITS:
+            for label in _CINIC_CLASSES:
+                (stage / split / label).mkdir(parents=True)
+        # Never extract links, metadata, or paths outside the expected class folders.
+        with tarfile.open(archive, "r|gz") as tar:
+            for member in tar:
+                parts = Path(member.name).parts
+                if (member.isfile() and len(parts) == 3 and parts[0] in _CINIC_SPLITS
+                        and parts[1] in _CINIC_CLASSES and parts[2].endswith(".png")
+                        and not parts[2].startswith(".")):
+                    with tar.extractfile(member) as image:
+                        stage.joinpath(*parts).write_bytes(image.read())
+        try:
+            stage.rename(target)
+        except OSError:
+            if not all((target / s).is_dir() for s in _CINIC_SPLITS):
+                raise
+    return target
+
+
+def _load_cinic(root, train_transform, test_transform):
+    directory = _cinic_directory(root)
+    splits = []
+    for split in _CINIC_SPLITS:
+        transform = test_transform if split == "test" else train_transform
+        data = datasets.ImageFolder(directory / split, transform=transform,
+                                    is_valid_file=lambda p: p.lower().endswith(".png")
+                                    and not Path(p).name.startswith("."))
+        if data.classes != _CINIC_CLASSES or not np.all(np.bincount(data.targets) == _CINIC_PER_CLASS):
+            raise ValueError(f"Expected 9,000 PNGs per CINIC-10 class in {directory / split}")
+        splits.append(data)
+    # Keep the same index order for the partition labels and lazy image reads.
+    train = torch.utils.data.ConcatDataset(splits[:2])
+    train.labels = np.concatenate([part.targets for part in splits[:2]])
+    test = splits[2]
+    test.labels = np.asarray(test.targets)
+    return train, test
+
+
 def init_dataset(cfg, min_total_samples_per_client=None):
     """Partition only official training data. Keep evaluation splits on the server."""
     root = _dataset_root(cfg)
@@ -783,6 +859,8 @@ def init_dataset(cfg, min_total_samples_per_client=None):
     if cfg.dataset == "cifar10":
         source = datasets.CIFAR10
         mean, std = (0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)
+    elif cfg.dataset == "cinic10":
+        mean, std = (0.47889522, 0.47227842, 0.43047404), (0.24205776, 0.23828046, 0.25874835)
     elif cfg.dataset == "cifar100":
         source = datasets.CIFAR100
         mean, std = (0.5071, 0.4867, 0.4408), (0.2675, 0.2565, 0.2761)
@@ -794,6 +872,12 @@ def init_dataset(cfg, min_total_samples_per_client=None):
         transforms.ToTensor(), normalize,
     ])
     test_transform = transforms.Compose([transforms.ToTensor(), normalize])
+    if cfg.dataset == "cinic10":
+        cfg.dataset_source = "https://doi.org/10.7488/ds/2448"
+        cfg.train_splits = ["train", "valid"]
+        cfg.server_eval_split = "test"
+        train, test = _load_cinic(root, train_transform, test_transform)
+        return _partition_train(cfg, train, test, minimum)
     train = ArrayDataset(*_extract_arrays(source(root=root, train=True, download=True)),
                          transform=train_transform)
     test = ArrayDataset(*_extract_arrays(source(root=root, train=False, download=True)),

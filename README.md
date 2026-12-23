@@ -33,6 +33,7 @@ python -m pytest -q tests
 ```bash
 python -u algorithms/expert_manifold.py --dataset cifar10 --shared_server_lr 1.0 --run_name E7
 python -u algorithms/expert_manifold.py --dataset cifar100 --shared_server_lr 1.0 --run_name E7_cifar100
+python -u algorithms/expert_manifold.py --dataset cinic10 --shared_server_lr 1.0 --run_name E7_cinic10
 python -u algorithms/expert_manifold.py --dataset agnews --shared_server_lr 1.0 --run_name E7_agnews
 python -u algorithms/expert_manifold.py --dataset sst2 --shared_server_lr 1.0 --run_name E7_sst2
 python -u algorithms/expert_manifold.py --dataset sst5 --shared_server_lr 1.0 --run_name E7_sst5
@@ -46,6 +47,7 @@ python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 -
 | 数据集 | 模型 | 训练 / 评估 | 最大 Token 数 | 客户端 / 每轮 | 每人最少样本 | 本地优化器 / 初始学习率 |
 | --- | --- | --- | ---: | --- | ---: | --- |
 | CIFAR-10 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
+| CINIC-10 | switch_vit | 180,000 / 90,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | CIFAR-100 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | AG News | switch_transformer | 120,000 / 7,600 | 128 | 200 / 20 | 20 | AdamW / 0.0003 |
 | SST-2 | switch_transformer | 67,349 / 872 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
@@ -61,6 +63,12 @@ python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 -
 - 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载需要访问 GitHub 原始文件和 Hugging Face。仅训练图像时可省略 tokenizers 依赖。
 - 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
 - `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
+
+### CINIC-10
+
+- 使用 [爱丁堡大学发布的 CINIC-10](https://doi.org/10.7488/ds/2448)。首次运行自动下载并校验 `CINIC-10.tar.gz`，解压至 `dataset/CINIC-10/`。并行跑多组实验前建议先准备一次缓存。
+- 离线运行时将原始压缩包放在 `--dataset_root` 指定的目录下，或直接将该参数指向包含 `train/`、`valid/`、`test/` 的解压目录。每个子集含 10 个类别目录，每类 9,000 张 PNG。
+- 合并 train 和 valid 后再按实验配置划分客户端，test 只在服务器评估。默认 `--partition dir --dir_alpha 0.1 --m 200 --frac 20`。训练采用随机裁剪和水平翻转，训练和测试均使用 [CINIC-10 官方归一化参数](https://github.com/BayesWatch/cinic-10)。
 
 ### OpenBookQA、WiC 和 BoolQ
 
