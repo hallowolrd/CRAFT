@@ -1,4 +1,4 @@
-"""HERA (A6): history-aware expert aggregation on the CRAFT sphere."""
+"""E7: task-gradient-weighted FC alignment and spherical history correction."""
 from __future__ import annotations
 
 import argparse
@@ -128,7 +128,17 @@ class ExpertManifold(ExpertCRAFT):
         if not (self.window > 0 and 0 < self.decay <= 1 and 0 <= self.cap <= math.pi/2):
             raise ValueError("Require window > 0, decay in (0,1] and angle in [0,pi/2]")
         self.banks = {}
-        self.sample_mass = list(map(float, cfg.sample_weights))
+        self.route_history = {}
+        cfg.ablation = "e7"
+        cfg.collect_route_mass = True
+        cfg.route_mode = "gradient"
+        cfg.effective_expert_rho_mode = "gradient_route_mass"
+        cfg.collect_route_pairs = False
+
+    def summary_lines(self):
+        return super().summary_lines() + [
+            "E7: gradient-weighted expert alignment and time-decayed gradient history"
+        ]
 
     def _make_sphere(self, key, U, rho, ids, prev):
         h = self._normalized_reference_direction(prev, U.size(1), U)
@@ -144,7 +154,7 @@ class ExpertManifold(ExpertCRAFT):
         active = lengths > 0
         U = g[active] / lengths[active, None]
         prev = self.previous_expert_updates.get(key)
-        row = dict(round=self.round_id, group=key, mode="R5-C", seed=self.cfg.seed,
+        row = dict(round=self.round_id, group=key, mode="E7", seed=self.cfg.seed,
                    usable=len(U), status="ok", cached=0, history_age=None,
                    conflict_before=None, conflict_after=None, rotation_angle=0.,
                    history_retained_cosine=None, requested_angle=None, replay_miss=0,
@@ -176,14 +186,28 @@ class ExpertManifold(ExpertCRAFT):
             if sphere.radius > EPS:
                 row["history_retained_cosine"] = float(F.cosine_similarity(
                     sphere.q, sphere.q + (d - sphere.d), dim=0).clamp(-1, 1))
+        # Keep the original E7 manifold.csv schema.
+        row.update(match_angle=None, match_distance=None,
+                   step_distance=float((d - sphere.d).norm()) if sphere else 0.)
         self.rows.append(row)
         return d
 
     def _history_mass(self, ctx, bank):
-        return self.sample_mass
+        # Update even on bypass rounds. Match the timestamp of the last
+        # nonzero direction and discard masses when their directions expire.
+        previous = self.route_history.get(ctx.group_key, {})
+        mass = {}
+        for cid, timestamp in bank.last.items():
+            if timestamp == self.round_id:
+                value = ctx.route_mass[cid][ctx.block_id][ctx.expert_id]
+                mass[cid] = value
+            else:
+                mass[cid] = previous[cid]
+        self.route_history[ctx.group_key] = mass
+        return mass
 
-    def _absent(self, last, selected, like, mass=None):
-        mass = self.sample_mass if mass is None else mass
+    def _absent(self, last, selected, like, mass):
+        # E7 excludes all selected clients, including those with zero FC updates.
         ages = {i: self.round_id - t for i, t in sorted(last.items())
                 if i not in selected and t >= 0 and 1 <= self.round_id - t <= self.window}
         weights = like.new_tensor([mass[i]*self.decay**age for i, age in ages.items()])
@@ -194,7 +218,14 @@ class ExpertManifold(ExpertCRAFT):
 
     def aggregate_expert(self, ctx):
         key = ctx.group_key
-        sphere, d, row = self._start(key, ctx.client_updates, ctx.weights, ctx.client_ids)
+        if ctx.route_mass is None:
+            raise ValueError(f"Missing gradient route mass for {key}")
+        masses = [ctx.route_mass[cid][ctx.block_id][ctx.expert_id] for cid in ctx.client_ids]
+        if any(not math.isfinite(m) or m < 0 for m in masses):
+            raise ValueError(f"Invalid gradient route mass for {key}")
+        # Preserve client order until _start filters out zero updates.
+        weights = ctx.client_updates.new_tensor(masses)
+        sphere, d, row = self._start(key, ctx.client_updates, weights, ctx.client_ids)
         bank = self.banks[key]
         mass = self._history_mass(ctx, bank)
         row["requested_angle"] = self.cap
@@ -233,15 +264,15 @@ class ExpertManifold(ExpertCRAFT):
         write_rows(folder, "manifold.csv", self.rows)
 
 
-def main(algorithm_name="expert_manifold", aggregator=ExpertManifold):
+def main():
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     parser.add_argument("--history_window", type=int, default=10)
     parser.add_argument("--memory_decay", type=float, default=.9)
     parser.add_argument("--max_angle", type=float, default=.35)
     args, sys.argv[1:] = parser.parse_known_args()
-    cfg = base.load_cfg(base.args_parser(), algorithm_name=algorithm_name)
+    cfg = base.load_cfg(base.args_parser(), algorithm_name="expert_e7")
     cfg.update(vars(args))
-    base.run_experiment(cfg, aggregator)
+    base.run_experiment(cfg, ExpertManifold)
 
 
 if __name__ == "__main__":
