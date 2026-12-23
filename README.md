@@ -59,10 +59,26 @@ python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 -
 - 仅划分训练集，服务器按原有流程每轮评估测试集。CIFAR-100 使用 100 个细分类别。
 - [AG News](https://github.com/mhjabreel/CharCnn_Keras/tree/master/data/ag_news_csv) 将新闻标题和描述用空格拼接。SST-5 使用 [Stanford 完整句子划分的文本镜像](https://github.com/harvardnlp/sent-conv-torch/tree/master/data)，先将 8,544 条 train 和 1,101 条 dev 合并，再将全部 9,645 条样本划分给客户端。服务器仅使用原始 test 的 2,210 条样本评估。
 - `sst2` 使用 [GLUE SST-2](https://huggingface.co/datasets/nyu-mll/glue/tree/main/sst2)，需要 pyarrow。全部 67,349 条 train 样本分配给客户端，不另划验证集。服务器使用 872 条 validation 样本评估，不下载隐藏标签的 test。日志中的测试准确率对应 GLUE SST-2 dev accuracy。建议报告预先指定轮次的结果，避免按评估集最高分选轮次。
-- 使用 [bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) 的 WordPiece 分词器，模型参数随机初始化。最大长度含 CLS 与 SEP，超长文本保留 SEP。批内动态补齐，注意力屏蔽补齐键，路由和专家统计跳过补齐位置。用 CLS 表示分类。
+- 使用 [bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) 的 WordPiece 分词器，模型参数随机初始化。最大长度含 CLS 与 SEP，超长文本保留 SEP。批内动态补齐，注意力屏蔽补齐键，路由和专家统计跳过补齐位置。默认对所有有效位置（含特殊符号）取平均。
 - 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载需要访问 GitHub 原始文件和 Hugging Face。仅训练图像时可省略 tokenizers 依赖。
 - 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
 - `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
+
+### Switch-Small-8 文本编码器
+
+六个文本任务默认使用 `--text_arch small8`，建议使用 PyTorch 2.6 或更高版本。这里采用参考 Switch-Base-8 的轻量分类编码器，随机初始化，无 Decoder。图像模型保持原配置。复现旧文本模型时在原命令中加 `--text_arch legacy`，使用原来的四专家 Top-2、绝对位置编码和 CLS 分类。旧 YAML 如指定了四专家或 Top-2，也请显式选择 legacy。
+
+- 6 层、隐藏维度 128、4 个注意力头、FFN 维度 512。第 2、4、6 层各有 8 个专家。采用 RMSNorm、共享双向相对位置偏置（32 桶）、缩放点积注意力、无偏置 ReLU FFN、Dropout 0.1。
+- 每个有效 token 在每个稀疏层分派一次，保留 FP32 Router 的原始 Top-1 softmax 概率，无容量限制。每层负载均衡损失为 8 乘以专家分派比例与平均概率的内积。
+- 本地目标为任务交叉熵加上 `--aux_loss_coef`（默认 0.01）乘以三层均衡损失的均值。设为 0 可关闭。E7 只统计任务梯度，优化器使用两项梯度之和。日志中 `avg_train_aux_loss` 已乘系数，分层值为未乘系数的原始损失。服务器评估只用任务损失。
+
+以 SST-2 为例，以下命令采用相同的共享参数步长，专家步长沿用各方法的设置。
+
+```bash
+python -u algorithms/expert_manifold.py --dataset sst2 --text_arch small8 --server_lr 0.1 --shared_server_lr 1.0 --run_name sst2_small8_E7
+python -u algorithms/expert_craft.py --dataset sst2 --text_arch small8 --server_lr 0.1 --shared_server_lr 1.0 --run_name sst2_small8_CRAFT
+python -u algorithms/expert_fedavg.py --dataset sst2 --text_arch small8 --server_lr 1.0 --shared_server_lr 1.0 --run_name sst2_small8_FedAvg
+```
 
 ### CINIC-10
 
@@ -83,7 +99,7 @@ python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 -
 直接运行 `python -u algorithms/expert_manifold.py` 即使用原 E7 默认配置。无需指定变体。算法标识沿用 `expert_e7`，默认结果保存在 `outputs/expert_e7/`，重名自动追加版本号。
 
 - 客户端在反向传播时累计每个专家的任务梯度强度，即选中的原始门控概率乘以 MoE 组合输出处的任务梯度 L2 范数，再乘实际批大小以抵消交叉熵的批均值缩放。配置中可核对 `effective_expert_rho_mode=gradient_route_mass`。
-- 每个专家的 FC1 和 FC2 分开聚合，默认共 24 组。当前对齐只在非零更新之间归一化任务梯度强度，总量为零时均匀分配。共享参数继续按样本量加权。
+- 每个专家的 FC1 和 FC2 分开聚合，Switch-Small-8 共 48 组，默认图像模型和旧文本模型共 24 组。当前对齐只在非零更新之间归一化任务梯度强度，总量为零时均匀分配。共享参数继续按样本量加权。
 - 仅使用本轮未参与且窗口内有有效方向的客户端。历史权重取记录该方向时的任务梯度强度，按轮龄衰减后归一化。本轮参与但 FC 更新为零的客户端仍排除在历史修正之外。
 - 服务器保持当前投影与初始更新范数，沿各 FC 的球面回溯以降低历史冲突。有效更新不足两个或没有可用历史时跳过旋转。
 

@@ -176,13 +176,31 @@ def load_cfg(arg, algorithm_name=None):
     if name != "cifar10" and (algorithm_name or overrides.get("alg", CRAFT_ALG)) != CRAFT_ALG:
         preset["shared_step_policy"] = "unified"
     if text:
-        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522)
+        arch = overrides.get("text_arch", "small8")
+        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch=arch)
+        if arch == "small8":
+            preset.update(num_experts=8, top_k=1, dropout=0.1, attention_dropout=0.1,
+                          aux_loss_coef=0.01)
+        elif arch != "legacy":
+            raise ValueError("text_arch must be small8 or legacy")
+    elif "text_arch" in overrides:
+        raise ValueError("text_arch only applies to text datasets")
     if not paired:
         preset.update(m=100 if small else 200, frac=10 if small else 20)
     if name in ("obqa", "boolq"):
         preset.update(server_eval_bs=64)
+    if overrides.get("aux_loss_coef", 0) and preset.get("text_arch") != "small8":
+        raise ValueError("Nonzero aux_loss_coef requires --text_arch small8")
     cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, overrides)
     if text:
+        if cfg.text_arch == "small8":
+            if cfg.top_k != 1 or cfg.num_experts != 8 or cfg.num_heads < 1 or cfg.dim % cfg.num_heads:
+                raise ValueError("small8 requires 8 experts, Top-1 and dim divisible by num_heads")
+            sparse = set(cfg.moe_layers)
+            if not sparse or len(sparse) != len(cfg.moe_layers) or not sparse.issubset(range(cfg.depth)):
+                raise ValueError("small8 requires valid sparse layer indices")
+            if cfg.aux_loss_coef < 0 or cfg.token_dropping or cfg.capacity_factor:
+                raise ValueError("small8 requires nonnegative aux_loss_coef and unlimited capacity")
         cfg.embedding_dim = cfg.get("embedding_dim", cfg.dim)
         if type(cfg.embedding_dim) is not int or cfg.embedding_dim <= 0:
             raise ValueError("embedding_dim must be a positive integer")
@@ -403,6 +421,8 @@ def args_parser():
     args.add_argument("--partition", type=str, help="data partition: iid or dir (dirichlet)")
     args.add_argument("--dir_alpha", type=float, help="Dirichlet alpha for non-iid splits")
     args.add_argument("--balance", type=str2bool, help="balance dataset separation")
+    args.add_argument("--text_arch", choices=["small8", "legacy"], help="Text encoder (default small8)")
+    args.add_argument("--aux_loss_coef", type=float, help="Switch-Small-8 balance coefficient")
     args.add_argument("--embedding_dim", type=int, help="Text embedding width (defaults to dim)")
     args.add_argument("--dim", type=int, help="Switch ViT hidden width (default 128, previously 256)")
     args.add_argument("--model", type=str, help="name of the model")
@@ -1171,16 +1191,20 @@ class MoEFFN(nn.Module):
         hidden_dim: int,
         num_experts: int = 4,
         top_k: int = 2,
+        *, switch_dropout=None,
     ) -> None:
         super().__init__()
         if not 0 < top_k <= num_experts:
             raise ValueError("top_k must be in [1, num_experts].")
         self.num_experts = int(num_experts)
         self.top_k = int(top_k)
-        self.router = nn.Linear(dim, num_experts)
+        self.switch = switch_dropout is not None
+        self.router = nn.Linear(dim, num_experts, bias=not self.switch)
         self.experts = nn.ModuleList(
-            [DenseFFN(dim, hidden_dim) for _ in range(num_experts)]
+            SwitchFFN(dim, hidden_dim, switch_dropout) if self.switch else DenseFFN(dim, hidden_dim)
+            for _ in range(num_experts)
         )
+        self.skip_route_gradient = False
         # Diagnostics filled in by forward(); not part of the parameter set.
         self.packed_cls = None
         self.route_mode = "all"
@@ -1199,14 +1223,24 @@ class MoEFFN(nn.Module):
         for expert_id in range(self.num_experts):
             self.expert_dispatch_counts[expert_id] = 0
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, aux=None) -> torch.Tensor:
         batch, num_tokens, _ = x.shape
-        logits = self.router(x)
+        if self.switch:
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                logits = self.router(x.float())
+        else:
+            logits = self.router(x)
         # Routing probabilities are computed in FP32 regardless of model dtype.
         probs = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
         topk_prob, topk_idx = torch.topk(probs, self.top_k, dim=-1)
 
-        if self.route_pairs is not None:
+        if aux is not None:
+            # Packed valid tokens only. The discrete fraction has no gradient.
+            counts = probs.new_zeros(self.num_experts)
+            counts.scatter_add_(0, topk_idx.flatten(), torch.ones_like(topk_prob.flatten()))
+            fraction = counts / max(topk_idx.numel(), 1)
+            aux.append(self.num_experts * (fraction * probs.mean(dim=(0, 1))).sum())
+        if self.route_pairs is not None and self.top_k == 2:
             pair = topk_idx.reshape(-1, 2)
             self.route_pairs.index_put_(
                 (pair[:, 0], pair[:, 1]), self.route_pairs.new_ones(len(pair)), accumulate=True
@@ -1239,6 +1273,8 @@ class MoEFFN(nn.Module):
             gates = topk_prob.detach().float()
 
             def collect_gradient(grad):
+                if self.skip_route_gradient:
+                    return
                 # Undo the mean over examples, including a smaller final batch.
                 strength = grad.detach().float().norm(dim=-1) * self.route_batch_size
                 contribution = gates * strength.unsqueeze(-1)
@@ -1368,6 +1404,123 @@ class SwitchViT(nn.Module):
         return [m for m in self.modules() if isinstance(m, MoEFFN)]
 
 
+class SwitchFFN(nn.Module):
+    """Bias-free T5-style FFN, also used for each individual expert."""
+
+    def __init__(self, dim, hidden, dropout):
+        super().__init__()
+        self.fc1 = nn.Linear(dim, hidden, bias=False)
+        self.dropout = nn.Dropout(dropout)
+        self.fc2 = nn.Linear(hidden, dim, bias=False)
+
+    def forward(self, x):
+        return self.fc2(self.dropout(torch.relu(self.fc1(x))))
+
+
+def relative_buckets(length, device):
+    """32 bidirectional T5 buckets, exact at small distances, capped at 128."""
+    index = torch.arange(length, device=device)
+    offset = index[None, :] - index[:, None]
+    distance = offset.abs()
+    far = 8 + (2 * torch.log2(distance.clamp_min(8).float() / 8)).long()
+    return (offset > 0).long() * 16 + torch.where(distance < 8, distance, far.clamp_max(15))
+
+
+class SwitchEncoderBlock(nn.Module):
+    def __init__(self, cfg, sparse):
+        super().__init__()
+        dim, hidden = cfg.dim, int(cfg.dim * cfg.mlp_ratio)
+        self.heads = cfg.num_heads
+        self.attn_norm = nn.RMSNorm(dim, eps=1e-6)
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.proj = nn.Linear(dim, dim, bias=False)
+        self.dropout = nn.Dropout(cfg.dropout)
+        self.attention_dropout = cfg.attention_dropout
+        self.ffn_norm = nn.RMSNorm(dim, eps=1e-6)
+        if sparse:
+            self.ffn = MoEFFN(dim, hidden, cfg.num_experts, 1, switch_dropout=cfg.dropout)
+        else:
+            self.ffn = SwitchFFN(dim, hidden, cfg.dropout)
+
+    def forward(self, x, bias, valid, aux):
+        b, n, d = x.shape
+        qkv = self.qkv(self.attn_norm(x)).view(b, n, 3, self.heads, d // self.heads)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(0)
+        y = nn.functional.scaled_dot_product_attention(
+            q, k, v, attn_mask=bias, dropout_p=self.attention_dropout if self.training else 0.)
+        x = x + self.dropout(self.proj(y.transpose(1, 2).reshape(b, n, d)))
+        y = self.ffn_norm(x)
+        if isinstance(self.ffn, MoEFFN):
+            packed = self.ffn(y[valid].unsqueeze(0), aux=aux)
+            y = torch.zeros_like(y)
+            y[valid] = packed.squeeze(0)
+        else:
+            y = self.ffn(y)
+        return x + self.dropout(y)
+
+
+class SwitchSmall8(nn.Module):
+    """Randomly initialized encoder for classification and shared choice scoring."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        dim, width = cfg.dim, cfg.embedding_dim
+        self.multiple_choice = cfg.dataset == "obqa"
+        self.embedding = nn.Embedding(cfg.vocab_size, width, padding_idx=0)
+        self.embedding_proj = nn.Linear(width, dim, bias=False) if width != dim else nn.Identity()
+        self.relative_bias = nn.Embedding(32, cfg.num_heads)
+        self.dropout = nn.Dropout(cfg.dropout)
+        self.blocks = nn.ModuleList(SwitchEncoderBlock(cfg, i in cfg.moe_layers)
+                                    for i in range(cfg.depth))
+        self.norm = nn.RMSNorm(dim, eps=1e-6)
+        self.head = nn.Linear(dim, 1 if self.multiple_choice else cfg.num_classes)
+        nn.init.normal_(self.relative_bias.weight, std=dim ** -0.5)
+        for layer in self.modules():
+            if isinstance(layer, nn.Linear):
+                nn.init.normal_(layer.weight, std=layer.in_features ** -0.5)
+                if layer.bias is not None:
+                    nn.init.zeros_(layer.bias)
+
+    def moe_layers(self):
+        return [m for m in self.modules() if isinstance(m, MoEFFN)]
+
+    def forward(self, ids, *, return_aux=False):
+        if self.multiple_choice:
+            if ids.ndim != 3 or ids.size(1) != 4:
+                raise ValueError("Expected OpenBookQA inputs of shape [questions, 4, tokens]")
+            ids = ids.flatten(0, 1)
+        valid = ids.ne(0)
+        x = self.dropout(self.embedding_proj(self.embedding(ids)))
+        buckets = relative_buckets(ids.size(1), ids.device)
+        bias = self.relative_bias(buckets).permute(2, 0, 1).unsqueeze(0)
+        bias = bias.masked_fill(~valid[:, None, None, :], float("-inf"))
+        aux = [] if return_aux else None
+        for block in self.blocks:
+            x = block(x, bias, valid, aux)
+        pooled = (self.norm(x) * valid.unsqueeze(-1)).sum(1) / valid.sum(1, keepdim=True).clamp_min(1)
+        logits = self.head(self.dropout(pooled))
+        if self.multiple_choice:
+            logits = logits.reshape(-1, 4)
+        return (logits, torch.stack(aux)) if return_aux else logits
+
+
+def backward_local(task, balance, layers):
+    """Only task gradients contribute to E7 statistics. Both losses train the model."""
+    if balance is None:
+        task.backward()
+    elif not any(layer.route_mode == "gradient" for layer in layers):
+        (task + balance).backward()
+    else:
+        task.backward(retain_graph=True)
+        for layer in layers:
+            layer.skip_route_gradient = True
+        try:
+            balance.backward()
+        finally:
+            for layer in layers:
+                layer.skip_route_gradient = False
+
+
 class SwitchTransformer(nn.Module):
     """Randomly initialized text encoder using the same expert groups as SwitchViT."""
 
@@ -1439,7 +1592,7 @@ def init_model(cfg, requires_grad=True):
     if model_name in {"switch_vit", "switchvit"}:
         model = build_switch_vit(cfg)
     elif model_name == "switch_transformer":
-        model = SwitchTransformer(cfg)
+        model = SwitchSmall8(cfg) if getattr(cfg, "text_arch", "legacy") == "small8" else SwitchTransformer(cfg)
     else:
         raise ValueError(f"Invalid model: {cfg.model}")
 
@@ -1594,6 +1747,10 @@ class Clients:
             train_loss_sum = torch.zeros((), device=self.device)
             train_correct = torch.zeros((), device=self.device, dtype=torch.long)
             train_seen = 0
+            use_aux = isinstance(model_i, SwitchSmall8) and self.cfg.aux_loss_coef > 0
+            layers = model_i.moe_layers() if use_aux else ()
+            if use_aux:
+                aux_sum = torch.zeros(len(layers), device=self.device)
             for _ in range(int(self.cfg.E)):  # Number of local epochs.
                 for batch in data_loader:
                     data, labels = move_batch_to_device(batch, self.device)
@@ -1601,14 +1758,20 @@ class Clients:
                     if getattr(self.cfg, "route_mode", "all") == "gradient":
                         for layer in model_i.moe_layers():
                             layer.route_batch_size = labels.shape[0]
-                    pred = model_i(data)
+                    balance = None
+                    if use_aux:
+                        pred, per_layer = model_i(data, return_aux=True)
+                        balance = self.cfg.aux_loss_coef * per_layer.mean()
+                        aux_sum += per_layer.detach() * labels.size(0)
+                    else:
+                        pred = model_i(data)
                     loss = model_i.loss(pred, labels)
                     with torch.no_grad():
                         batch_n = int(labels.shape[0])
                         train_loss_sum += loss.detach() * batch_n
                         train_correct += (pred.argmax(dim=1) == labels).sum()
                         train_seen += batch_n
-                    loss.backward()
+                    backward_local(loss, balance, layers)
                     optimizer.step()
             if collect_activation:
                 # Counts are per-round statistics: they are reported next to the
@@ -1632,6 +1795,13 @@ class Clients:
                     "train_acc": 100.0 * float(train_correct.item()) / train_seen,
                     "num_samples": int(train_seen),
                 }
+                if use_aux:
+                    metrics = res_clients["client_train_metrics"][client_i]
+                    metrics["train_task_loss"] = metrics["train_loss"]
+                    metrics["train_aux_loss"] = self.cfg.aux_loss_coef * aux_sum.mean().item() / train_seen
+                    metrics["train_loss"] += metrics["train_aux_loss"]
+                    metrics["aux_by_layer"] = dict(zip(sorted(self.cfg.moe_layers),
+                                                        (aux_sum / train_seen).tolist()))
         res_clients["selected_clients"] = selected_clients
         return res_clients
 
@@ -1811,10 +1981,22 @@ def _aggregate_train_metrics(client_metrics) -> dict:
     avg_acc = sum(float(m["train_acc"]) * int(m["num_samples"]) for m in valid) / total_weight
     return {
         "avg_train_loss": float(avg_loss),
-        "avg_train_task_loss": float(avg_loss),
-        "avg_train_aux_loss": 0.0,
+        "avg_train_task_loss": sum(m.get("train_task_loss", m["train_loss"]) * m["num_samples"]
+                                   for m in valid) / total_weight,
+        "avg_train_aux_loss": sum(m.get("train_aux_loss", 0.) * m["num_samples"]
+                                  for m in valid) / total_weight,
         "avg_train_acc": float(avg_acc),
     }
+
+
+def _average_aux_layers(metrics):
+    totals = defaultdict(float)
+    count = 0
+    for client in metrics.values():
+        count += client["num_samples"]
+        for index, value in client.get("aux_by_layer", {}).items():
+            totals[index] += value * client["num_samples"]
+    return {index: value / count for index, value in totals.items() if count}
 
 
 def _client_train_diagnostics(client_metrics) -> dict:
@@ -1929,7 +2111,7 @@ def FL_train(cfg, server, clients, dataset):
                     "client_diagnostics": _client_train_diagnostics(
                         res_clients.get("client_train_metrics")
                     ),
-                    "avg_train_aux_loss_by_layer": {},
+                    "avg_train_aux_loss_by_layer": _average_aux_layers(res_clients.get("client_train_metrics", {})),
                     "moe_stats": moe_stats,
                 }
             )
@@ -2767,7 +2949,7 @@ class ExpertAggregator(CRAFTBase):
         self.round_id = 0
         self.previous_client_ids: Tuple[int, ...] = ()
         self.previous_expert_updates: Dict[str, torch.Tensor] = {}
-        # rho source for the 24 expert groups: "sample_count" (train images) or
+        # rho source for the expert groups: "sample_count" (train images) or
         # "activation_count" (tokens dispatched to that layer/expert this round).
         self.expert_rho_mode = self.weight_mode(cfg)
         # Counters for the activation rho variant logs.
