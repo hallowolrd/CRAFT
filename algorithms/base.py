@@ -108,8 +108,12 @@ DATASETS = {
     "agnews": (4, 120000, 7600),
     "sst2": (2, 67349, 872),
     "sst5": (5, 9645, 2210),
+    "obqa": (4, 5457, 500),
+    "wic": (2, 5428, 638),
+    "boolq": (2, 9427, 3270),
 }
-TEXT_LENGTHS = {"agnews": 128, "sst2": 64, "sst5": 64}
+TEXT_LENGTHS = {"agnews": 128, "sst2": 64, "sst5": 64,
+                "obqa": 128, "wic": 128, "boolq": 256}
 SUPPORTED_PROTOCOLS = {f"{name}_official" for name in DATASETS}
 
 
@@ -160,18 +164,22 @@ def load_cfg(arg, algorithm_name=None):
         raise ValueError(f"Unknown dataset {name}. Choose from {tuple(DATASETS)}")
     text = name in TEXT_LENGTHS
     small = name in ("sst2", "sst5")
+    paired = name in ("obqa", "wic", "boolq")
     model = "switch_transformer" if text else "switch_vit"
     optimizer = str(overrides.get("optimizer", "adamw" if text else "sgd")).lower()
     if optimizer not in ("adamw", "sgd"):
         raise ValueError("optimizer must be adamw or sgd")
     preset = dict(model=model, data_protocol=f"{name}_official",
-                  m=100 if small else 200, frac=10 if small else 20,
-                  min_samples=5 if small else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
+                  min_samples=5 if small or paired else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
                   weight_decay=0.01 if optimizer == "adamw" else 0.0)
     if name != "cifar10" and (algorithm_name or overrides.get("alg", CRAFT_ALG)) != CRAFT_ALG:
         preset["shared_step_policy"] = "unified"
     if text:
         preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522)
+    if not paired:
+        preset.update(m=100 if small else 200, frac=10 if small else 20)
+    if name in ("obqa", "boolq"):
+        preset.update(server_eval_bs=64)
     cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, overrides)
     if text:
         cfg.embedding_dim = cfg.get("embedding_dim", cfg.dim)
@@ -186,6 +194,9 @@ def load_cfg(arg, algorithm_name=None):
     cfg.model = model
     if cfg.min_samples < 1 or (text and cfg.max_length < 3):
         raise ValueError("Require min_samples >= 1 and text max_length >= 3")
+
+    if paired and cfg.max_length < (9 if name == "wic" else 5):
+        raise ValueError(f"Insufficient --max_length for {name}")
 
     if algorithm_name:
         # 算法入口脚本决定算法名，忽略 cfg / --alg 中的旧值。
@@ -482,7 +493,8 @@ def _normalize_dataset_name(dataset_name):
     """Normalize dataset aliases to canonical internal names."""
     if dataset_name is None:
         return dataset_name
-    return re.sub(r"[-_ ]", "", str(dataset_name).lower())
+    name = re.sub(r"[-_ ]", "", str(dataset_name).lower())
+    return "obqa" if name == "openbookqa" else name
 
 
 def _as_numpy(array_like):
@@ -793,7 +805,16 @@ def init_dataset(cfg, min_total_samples_per_client=None):
 _AG = "https://raw.githubusercontent.com/mhjabreel/CharCnn_Keras/master/data/ag_news_csv/"
 _SST = "https://raw.githubusercontent.com/harvardnlp/sent-conv-torch/master/data/"
 _GLUE_SST2 = "https://huggingface.co/datasets/nyu-mll/glue/resolve/main/sst2/"
+_OPENBOOK = "https://huggingface.co/datasets/allenai/openbookqa/resolve/main/"
+_SUPERGLUE = "https://huggingface.co/datasets/aps/super_glue/resolve/main/"
 _TEXT_FILES = {
+    "boolq/train-00000-of-00001.parquet": (_SUPERGLUE, "41e2ce07ac0d3bcd411bd4b6326bab2cff5fa67bacdbbcea74bb9e001ec635d3"),
+    "boolq/validation-00000-of-00001.parquet": (_SUPERGLUE, "f46438b8cce048184552a2bfcdb8252eadb3a2602f0c22334caccd9b6ea547d6"),
+    "main/validation-00000-of-00001.parquet": (_OPENBOOK, "35370b9cfee8c1ff325ccc74adc434d12c47ca0ac3244aa87f3fa77069285206"),
+    "main/test-00000-of-00001.parquet": (_OPENBOOK, "cd5483e366daa230c1c87bbdc512d8b7229f14f6dd04d19fc8b1a3855aaaa8a3"),
+    "main/train-00000-of-00001.parquet": (_OPENBOOK, "98148f8a54e62eb862346a75192d5fb824d6cbb68f2f59aecd793d39ecb5cd8b"),
+    "wic/train-00000-of-00001.parquet": (_SUPERGLUE, "d6d2231730f52800dba48219790ee9b76381bbba7c99ea76047081631877ec80"),
+    "wic/validation-00000-of-00001.parquet": (_SUPERGLUE, "22cc5df62bf76c8ed47ea0c92b4bb1bce698984ac1c10493250365d3419ac6da"),
     "train-00000-of-00001.parquet": (_GLUE_SST2, "66a253e67968acfabcbe49dbe9da964b42ac1c851c40ab760e8c8942efdb3229"),
     "validation-00000-of-00001.parquet": (_GLUE_SST2, "a1371f3b3a7b0bcefa8388799a9359dc3ce76c349cc0079507a7991364fd2a9b"),
     "tokenizer.json": ("https://huggingface.co/google-bert/bert-base-uncased/resolve/main/",
@@ -807,9 +828,9 @@ _TEXT_FILES = {
 
 
 def _text_file(root, name):
-    root.mkdir(parents=True, exist_ok=True)
     path = root / name
     prefix, digest = _TEXT_FILES[name]
+    path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
         torch.hub.download_url_to_file(prefix + name, str(path), hash_prefix=digest)
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
@@ -863,8 +884,92 @@ class TextDataset(Dataset):
         return self.tokens[index], int(self.labels[index])
 
 
+def _encode_task(row, name, tokenizer, limit):
+    """Return sequences, one label and original lengths for a single example."""
+    cls, sep = tokenizer.token_to_id("[CLS]"), tokenizer.token_to_id("[SEP]")
+
+    def tokens(text):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+
+    def pair(first, second):
+        return [cls] + first + [sep] + second + [sep]
+
+    budget = limit - 3
+    if name == "obqa":
+        choices = row["choices"]
+        labels = choices["label"]
+        if len(labels) != 4 or len(set(labels)) != 4 or len(choices["text"]) != 4:
+            raise ValueError("OpenBookQA requires four distinct option labels")
+        label = labels.index(row["answerKey"])
+        question = tokens(row["question_stem"])
+        options = [tokens(text) for text in choices["text"]]
+        lengths = [len(question) + len(option) + 3 for option in options]
+        # Use the same question prefix for all four candidates.
+        keep = min(len(question), max(1, budget - max(map(len, options))))
+        return [pair(question[:keep], o[:budget - keep]) for o in options], label, lengths
+
+    label = row["label"]
+    if label not in (0, 1):
+        raise ValueError(f"Missing or invalid {name} label: {label}")
+    if name == "boolq":
+        question, passage = tokens(row["question"]), tokens(row["passage"])
+        length = len(question) + len(passage) + 3
+        question = question[:budget - 1]
+        return pair(question, passage[:budget - len(question)]), label, [length]
+
+    # WiC offsets refer to the original Unicode strings, before WordPiece.
+    if name != "wic":
+        raise ValueError(name)
+    spans = []
+    for i in ("1", "2"):
+        sentence = row["sentence" + i]
+        start, end = row["start" + i], row["end" + i]
+        if not 0 <= start < end <= len(sentence):
+            raise ValueError("Invalid WiC target span")
+        target = tokens(sentence[start:end])
+        if not target:
+            raise ValueError("Empty WiC target")
+        spans.append((tokens(sentence[:start]), target, tokens(sentence[end:])))
+    remaining = budget - 4 - sum(len(target) for _, target, _ in spans)
+    if remaining < 0:
+        raise ValueError("Increase --max_length to preserve both WiC target words")
+    lengths = [len(left) + len(right) for left, _, right in spans]
+    size = min(lengths[0], max(remaining // 2, remaining - lengths[1]))
+    marked = []
+    for (left, target, right), n in zip(spans, (size, remaining - size)):
+        before = min(len(left), max(n // 2, n - len(right)))
+        marked.append(left[len(left) - before:] + [tokenizer.token_to_id("[unused0]")]
+                      + target + [tokenizer.token_to_id("[unused1]")] + right[:n - before])
+    return pair(*marked), label, [limit - remaining + sum(lengths)]
+
+
+class TaskDataset(TextDataset):
+    def __init__(self, paths, name, tokenizer, limit):
+        import pyarrow.parquet as pq
+
+        self.tokens, labels, lengths = [], [], []
+        batches = (batch for path in paths for batch in pq.ParquetFile(path).iter_batches(batch_size=512))
+        for batch in batches:
+            for row in batch.to_pylist():
+                ids, label, sizes = _encode_task(row, name, tokenizer, limit)
+                if name == "obqa":
+                    self.tokens.append(tuple(torch.tensor(seq, dtype=torch.long) for seq in ids))
+                else:
+                    self.tokens.append(torch.tensor(ids, dtype=torch.long))
+                labels.append(label)
+                lengths.extend(sizes)
+        self.labels = np.asarray(labels, dtype=np.int64)
+        self.stats = dict(mean=float(np.mean(lengths)), p95=float(np.percentile(lengths, 95)),
+                          maximum=max(lengths), truncated=sum(n > limit for n in lengths))
+
+
 def _pad_text(batch):
     tokens, labels = zip(*batch)
+    if isinstance(tokens[0], tuple):
+        # Keep the outer batch indexed by question, including for E7's loss scaling.
+        flat = [seq for options in tokens for seq in options]
+        padded = nn.utils.rnn.pad_sequence(flat, batch_first=True, padding_value=0)
+        return padded.reshape(len(batch), 4, -1), torch.tensor(labels)
     return nn.utils.rnn.pad_sequence(tokens, batch_first=True, padding_value=0), torch.tensor(labels)
 
 
@@ -877,6 +982,24 @@ def _load_text(cfg, root):
     if tokenizer.token_to_id("[PAD]") != 0 or tokenizer.get_vocab_size() != cfg.vocab_size:
         raise ValueError("Expected the bert-base-uncased vocabulary with PAD=0")
     cfg.tokenizer = "google-bert/bert-base-uncased"
+
+    if cfg.dataset in ("obqa", "wic", "boolq"):
+        obqa = cfg.dataset == "obqa"
+        folder = "main" if obqa else cfg.dataset
+        cfg.dataset_source = "allenai/openbookqa/main" if obqa else f"aps/super_glue/{folder}"
+        cfg.server_eval_split = "test" if obqa else "validation"
+
+        cfg.train_splits = ["train", "validation"] if obqa else ["train"]
+
+        def load_splits(splits):
+            paths = [_text_file(root, f"{folder}/{split}-00000-of-00001.parquet")
+                     for split in splits]
+            return TaskDataset(paths, cfg.dataset, tokenizer, cfg.max_length)
+
+        train = load_splits(cfg.train_splits)
+        evaluation = load_splits([cfg.server_eval_split])
+        cfg.length_stats = {"train": train.stats, cfg.server_eval_split: evaluation.stats}
+        return train, evaluation
 
     if cfg.dataset == "sst2":
         cfg.dataset_source = "nyu-mll/glue/sst2"
@@ -1176,7 +1299,8 @@ class SwitchTransformer(nn.Module):
                   cfg.num_experts, cfg.top_k) for i in range(cfg.depth)
         ])
         self.norm = nn.LayerNorm(dim)
-        self.head = nn.Linear(dim, cfg.num_classes)
+        self.multiple_choice = getattr(cfg, "dataset", None) == "obqa"
+        self.head = nn.Linear(dim, 1 if self.multiple_choice else cfg.num_classes)
         self.apply(_init_module)
         if width != dim:
             # Preserve token scale relative to the additive positional embedding.
@@ -1187,11 +1311,16 @@ class SwitchTransformer(nn.Module):
         nn.init.trunc_normal_(self.pos_embed, std=0.02)
 
     def forward(self, ids):
+        if self.multiple_choice:
+            if ids.ndim != 3 or ids.size(1) != 4:
+                raise ValueError("Expected OpenBookQA inputs of shape [questions, 4, tokens]")
+            ids = ids.flatten(0, 1)
         padding_mask = ids.eq(0)
         x = self.embedding_proj(self.embedding(ids)) + self.pos_embed[:, :ids.size(1)]
         for block in self.blocks:
             x = block(x, padding_mask)
-        return self.head(self.norm(x[:, 0]))
+        logits = self.head(self.norm(x[:, 0]))
+        return logits.reshape(-1, 4) if self.multiple_choice else logits
 
     def moe_layers(self):
         return [m for m in self.modules() if isinstance(m, MoEFFN)]

@@ -36,17 +36,23 @@ python -u algorithms/expert_manifold.py --dataset cifar100 --shared_server_lr 1.
 python -u algorithms/expert_manifold.py --dataset agnews --shared_server_lr 1.0 --run_name E7_agnews
 python -u algorithms/expert_manifold.py --dataset sst2 --shared_server_lr 1.0 --run_name E7_sst2
 python -u algorithms/expert_manifold.py --dataset sst5 --shared_server_lr 1.0 --run_name E7_sst5
+python -u algorithms/expert_manifold.py --dataset obqa --shared_server_lr 1.0 --run_name E7_obqa
+python -u algorithms/expert_manifold.py --dataset wic --shared_server_lr 1.0 --run_name E7_wic
+python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 --run_name E7_boolq
 ```
 
 ### 数据集默认配置
 
-| 数据集 | 模型 | 训练 / 测试 | 最大 Token 数 | 客户端 / 每轮 | 每人最少样本 | 本地优化器 / 初始学习率 |
+| 数据集 | 模型 | 训练 / 评估 | 最大 Token 数 | 客户端 / 每轮 | 每人最少样本 | 本地优化器 / 初始学习率 |
 | --- | --- | --- | ---: | --- | ---: | --- |
 | CIFAR-10 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | CIFAR-100 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | AG News | switch_transformer | 120,000 / 7,600 | 128 | 200 / 20 | 20 | AdamW / 0.0003 |
 | SST-2 | switch_transformer | 67,349 / 872 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
 | SST-5 | switch_transformer | 9,645 / 2,210 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
+| OpenBookQA | switch_transformer | 5,457 / 500 | 128 / 选项 | 200 / 20 | 5 | AdamW / 0.0003 |
+| WiC | switch_transformer | 5,428 / 638 | 128 | 200 / 20 | 5 | AdamW / 0.0003 |
+| BoolQ | switch_transformer | 9,427 / 3,270 | 256 | 200 / 20 | 5 | AdamW / 0.0003 |
 
 - 仅划分训练集，服务器按原有流程每轮评估测试集。CIFAR-100 使用 100 个细分类别。
 - [AG News](https://github.com/mhjabreel/CharCnn_Keras/tree/master/data/ag_news_csv) 将新闻标题和描述用空格拼接。SST-5 使用 [Stanford 完整句子划分的文本镜像](https://github.com/harvardnlp/sent-conv-torch/tree/master/data)，先将 8,544 条 train 和 1,101 条 dev 合并，再将全部 9,645 条样本划分给客户端。服务器仅使用原始 test 的 2,210 条样本评估。
@@ -55,6 +61,14 @@ python -u algorithms/expert_manifold.py --dataset sst5 --shared_server_lr 1.0 --
 - 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载需要访问 GitHub 原始文件和 Hugging Face。仅训练图像时可省略 tokenizers 依赖。
 - 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
 - `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
+
+### OpenBookQA、WiC 和 BoolQ
+
+这三项任务都需要 `pyarrow` 和 `tokenizers`。首次加载将下载训练集与带标签的评估集，分目录缓存到 `dataset/text/` 并校验 SHA-256。按实验配置划分客户端，默认 `--partition dir --dir_alpha 0.1 --m 200 --frac 20`，支持 YAML 和命令行覆盖。每个样本对应一个标签，损失使用交叉熵，评估指标为准确率。
+
+- [OpenBookQA](https://huggingface.co/datasets/allenai/openbookqa) 使用 main 版，先合并 train（4,957 题）和 validation（500 题），再进行客户端划分。服务器使用 test（500 题），不引入额外知识。支持 `obqa` 和 `openbookqa`。题干与四个选项分别配对编码，共享一个标量打分头，得分最高的选项为预测答案。划分、批大小和 E7 梯度统计的批均值补偿均按题计数，长度统计按题干与选项对计数。Dirichlet 标签对应正确选项位置，不能解释为题目主题偏斜。
+- [SuperGLUE](https://huggingface.co/datasets/aps/super_glue) 的 WiC 和 BoolQ 官方 test 标签均为 -1，因此用 train 训练，validation 作为服务器测试集。结果文件里的 test 指标对应验证集，默认按标签做 Dirichlet 划分，α = 0.1。可用 `--partition iid` 切换。
+- WiC 用原始字符偏移在两个句子中分别标出目标词，使用词表中的 `[unused0]` 和 `[unused1]` 包围目标，超长时保留两个目标及附近上下文。BoolQ 将问题置于文章之前，优先截断文章尾部。各段以 `[SEP]` 分隔。可用 `--max_length` 调整输入长度，查看配置中的 `length_stats` 核对截断数量。
 
 ### E7 的专家聚合
 
