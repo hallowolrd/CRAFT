@@ -1,15 +1,15 @@
 # HERA 项目启动指南
 
-在 `manifold` 分支运行图像和文本分类联邦实验。主方法是 HERA（E7）。所有训练命令均在仓库根目录执行，无需额外的 YAML 配置文件。
+在 `acg` 分支运行图像和文本分类联邦实验。主方法是 HERA（E7）。所有训练命令均在仓库根目录执行，无需额外的 YAML 配置文件。
 
 Switch ViT 和 Switch Transformer 的默认隐藏维度为 128，FFN 隐藏维度为 512。复现原有实验时，指定 `--dim 256`，并用不同的 `--run_name` 区分结果，例如 `E7_d256`。同一组算法对比请保持维度一致，运行后可在 `config_used.yaml` 中核对 `dim`。
 
 ## 1. 准备环境
 
-首次获取项目时执行以下命令。已有本地仓库时，直接进入项目根目录并切换到 `manifold` 分支。
+首次获取项目时执行以下命令。已有本地仓库时，直接进入项目根目录并切换到 `acg` 分支。
 
 ```bash
-git clone --branch manifold --single-branch https://github.com/hallowolrd/CRAFT.git
+git clone --branch acg --single-branch https://github.com/hallowolrd/CRAFT.git
 cd CRAFT
 ```
 
@@ -105,7 +105,7 @@ python -u algorithms/expert_fedavg.py --dataset sst2 --text_arch small8 --server
 
 ## 3. 启动对比实验
 
-以下为 CIFAR-10 示例。其他数据集直接替换 `--dataset` 和 `--run_name`，保留相同的聚合步长。请保留 `--shared_server_lr 1.0`，该参数会启用统一的共享步长，确保四种算法对路由器和其他共享参数采用相同的按样本量加权的 FedAvg 更新。
+以下为 CIFAR-10 示例。其他数据集直接替换 `--dataset` 和 `--run_name`，保留相同的聚合步长。请保留 `--shared_server_lr 1.0`，该参数会启用统一的共享步长，确保 HERA、ExpertCRAFT、ExpertFedAvg 和 ExpertJointCRAFT对路由器和其他共享参数采用相同的按样本量加权的 FedAvg 更新。
 
 ### ExpertCRAFT
 
@@ -130,6 +130,18 @@ python -u algorithms/expert_fedavg.py --dataset cifar10 --dim 128 --T 500 --seed
 ```bash
 python -u algorithms/expert_joint_craft.py --dataset cifar10 --dim 128 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name ExpertJointCRAFT
 ```
+
+### ExpertSemanticBias（完整 FedACG + 历史语义偏差修正）
+
+```bash
+python -u algorithms/expert_semantic_bias.py --dataset cifar10 --dim 128 --T 500 --seed 77 --server_lr 1.0 --shared_server_lr 1.0 --run_name ExpertSemanticBias
+```
+
+可替换为上表任一数据集。该基线沿用本仓库的模型、数据划分、本地优化器和辅助损失设置。按照 [FedACG 源分支](https://github.com/linwen81825-coder/FedACG/tree/93ef5a8882bcea19de4779cecd2aeaa21c4a057a) 的等权模式，所有参数使用动量前瞻（0.85）和相对前瞻模型的平方距离正则（0.001）。共享参数和专家参数均按参与客户端等权平均，步长固定为 1.0。该实验比较完整训练方法，无法单独归因于专家修正。
+
+每个专家合并全部参数独立回归。Top-2 统计使用选中门控归一化权重，最后一个 CLS 池化块只统计首 token。Small8 按实际 Top-1 门控统计所有非填充 token，OBQA 的四个选项沿用所属问题的答案标签。零路由客户端保留在等权分母中，跳过该专家的回归观测。
+
+累积 10 个有类别分布差异的历史轮次后，用此前的统计量计算修正，再纳入当前轮。衰减为 0.95，岭系数为 0.001，强度为 1.0，修正范数上限为原始专家平均更新范数的 50%。参数与动量使用相同的修正。类别直方图由客户端额外上传，历史回归统计保存在服务器 CPU 内存中。
 
 ## 4. 查看实验结果
 

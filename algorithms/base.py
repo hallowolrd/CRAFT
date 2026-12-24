@@ -175,6 +175,11 @@ def load_cfg(arg, algorithm_name=None):
                   weight_decay=0.01 if optimizer == "adamw" else 0.0)
     if name != "cifar10" and (algorithm_name or overrides.get("alg", CRAFT_ALG)) != CRAFT_ALG:
         preset["shared_step_policy"] = "unified"
+    if algorithm_name == "expert_semantic_bias":
+        preset.update(server_lr=1.0, shared_server_lr=1.0, shared_step_policy="unified",
+                      acg_beta=0.85, acg_prox=0.001, expert_rho_mode="uniform",
+                      semantic_decay=0.95, semantic_ridge=0.001, semantic_warmup=10,
+                      semantic_strength=1.0, semantic_max_ratio=0.5)
     if text:
         arch = overrides.get("text_arch", "small8")
         preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch=arch)
@@ -1206,6 +1211,7 @@ class MoEFFN(nn.Module):
         )
         self.skip_route_gradient = False
         # Diagnostics filled in by forward(); not part of the parameter set.
+        self.route_observer = None
         self.packed_cls = None
         self.route_mode = "all"
         self.route_pairs = None
@@ -1234,6 +1240,8 @@ class MoEFFN(nn.Module):
         probs = torch.softmax(logits.float(), dim=-1).to(logits.dtype)
         topk_prob, topk_idx = torch.topk(probs, self.top_k, dim=-1)
 
+        if self.route_observer is not None:
+            self.route_observer(topk_idx, topk_prob.detach())
         if aux is not None:
             # Packed valid tokens only. The discrete fraction has no gradient.
             counts = probs.new_zeros(self.num_experts)
@@ -1709,6 +1717,7 @@ class Clients:
         self.cfg = cfg
         self.device = cfg.device
         self.datasets = dataset
+        self.local_policy = None
 
     def local_update(self, model_server, selected_clients, round_t):
         """Run local training for each selected client and collect their updates."""
@@ -1727,9 +1736,14 @@ class Clients:
         collect_pairs = getattr(self.cfg, "collect_route_pairs", False)
         if collect_pairs:
             res_clients["expert_pairs"] = {}
+        policy = self.local_policy
+        if policy is not None:
+            policy.prepare_round(model_server)
         # Local training for each selected client.
         for client_i in selected_clients:
             model_i = copy.deepcopy(model_server).train()
+            if policy is not None:
+                policy.begin_client(model_i)
             if collect_activation:
                 enable_dispatch_counting(model_i, True)
             if collect_mass:
@@ -1755,6 +1769,8 @@ class Clients:
                 for batch in data_loader:
                     data, labels = move_batch_to_device(batch, self.device)
                     model_i.zero_grad()
+                    if policy is not None:
+                        policy.begin_batch(data, labels)
                     if getattr(self.cfg, "route_mode", "all") == "gradient":
                         for layer in model_i.moe_layers():
                             layer.route_batch_size = labels.shape[0]
@@ -1766,6 +1782,8 @@ class Clients:
                     else:
                         pred = model_i(data)
                     loss = model_i.loss(pred, labels)
+                    if policy is not None:
+                        loss = loss + policy.penalty(model_i, model_server)
                     with torch.no_grad():
                         batch_n = int(labels.shape[0])
                         train_loss_sum += loss.detach() * batch_n
@@ -1788,6 +1806,8 @@ class Clients:
                     i: (block.ffn.route_pairs + block.ffn.route_pairs.T).cpu()
                     for i, block in enumerate(model_i.blocks) if isinstance(block.ffn, MoEFFN)
                 }
+            if policy is not None:
+                policy.finish_client(model_i, client_i, res_clients)
             res_clients["models"][client_i] = model_i.state_dict()
             if train_seen > 0:
                 res_clients["client_train_metrics"][client_i] = {
@@ -3345,6 +3365,7 @@ def run_experiment(cfg, aggregator_builder: Callable):
     dataset = init_dataset(cfg)
     server = Server(cfg, aggregator_builder)
     clients = Clients(cfg, dataset)
+    clients.local_policy = getattr(server.algorithm, "local_policy", None)
     FL_train(cfg, server, clients, dataset)
 
 
