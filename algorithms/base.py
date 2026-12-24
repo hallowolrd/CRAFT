@@ -211,6 +211,13 @@ def load_cfg(arg, algorithm_name=None):
             raise ValueError("embedding_dim must be a positive integer")
     elif "embedding_dim" in overrides:
         raise ValueError("embedding_dim only applies to text datasets")
+    cfg.lr_schedule = str(cfg.lr_schedule).lower()
+    if cfg.lr_schedule not in ("exp", "cosine"):
+        raise ValueError("lr_schedule must be exp or cosine")
+    if cfg.lr_schedule == "cosine":
+        cfg.lr_min = float(cfg.lr_min)
+        if not 0 <= cfg.lr_min <= float(cfg.lr) < float("inf"):
+            raise ValueError("Cosine annealing requires 0 <= lr_min <= lr with finite rates")
     cfg.dataset, cfg.optimizer = name, optimizer
     cfg.num_classes = DATASETS[name][0]
     if str(cfg.model).lower().replace("_", "") != model.replace("_", ""):
@@ -413,7 +420,11 @@ def args_parser():
     args.add_argument("--bs", type=int, help="size of local mini-batches")
     args.add_argument("--E", type=int, help="number of epochs")
     args.add_argument("--T", type=int, help="number of training rounds")
-    args.add_argument("--lr", type=float, help="learning rate")
+    args.add_argument("--lr", type=float, help="initial local learning rate")
+    args.add_argument("--lr_schedule", type=str.lower, choices=("exp", "cosine"),
+                      help="Local learning rate schedule by communication round (default: exp)")
+    args.add_argument("--lr_min", type=float,
+                      help="Final local learning rate at round T for cosine (default: 0)")
     args.add_argument("--seed", type=int, help="seed")
     args.add_argument("--min_samples", type=int, help="minimum training samples per client")
     args.add_argument("--max_length", type=int, help="maximum text tokens including CLS and SEP")
@@ -1758,6 +1769,8 @@ class Clients:
             dataset_i = DatasetSplit(self.datasets, client_i)
             data_loader = init_data_loader(self.cfg, dataset_i)
             optimizer = init_optimizer(self.cfg, model_i, round_t)
+            # All selected clients share the same learning rate for this round.
+            res_clients["lr"] = float(optimizer.param_groups[0]["lr"])
             train_loss_sum = torch.zeros((), device=self.device)
             train_correct = torch.zeros((), device=self.device, dtype=torch.long)
             train_seen = 0
@@ -2118,6 +2131,7 @@ def FL_train(cfg, server, clients, dataset):
             round_results.append(
                 {
                     "round_id": int(t),
+                    "lr": res_clients["lr"],
                     "selected_clients": [int(c) for c in res_clients.get("selected_clients", [])],
                     "train_metrics": _aggregate_train_metrics(
                         res_clients.get("client_train_metrics")
@@ -2356,6 +2370,7 @@ def save_run_outputs(
         "test_loss",
         "test_acc",
         "best_acc",
+        "lr",
     ]
     with open(csv_path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.writer(fh)
@@ -2376,6 +2391,7 @@ def save_run_outputs(
                     test_metrics["test_loss"],
                     test_metrics["test_acc"],
                     item["best_acc"],
+                    item["lr"],
                 ]
             )
 

@@ -64,6 +64,16 @@ python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 -
 - 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
 - `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
 
+### 按通信轮次调整本地学习率
+
+默认沿用指数衰减（`--lr_schedule exp`，`lr_decay=0.999`）。在原命令后追加 `--lr_schedule cosine --lr_min 0.0005` 即可启用无重启的余弦退火。命令行优先于 YAML。余弦模式忽略 `lr_decay`，最低学习率默认 0，须满足 `0 <= lr_min <= lr`。同一轮所有客户端使用相同的本地学习率，服务器步长独立设置。
+
+```bash
+python -u algorithms/expert_manifold.py --dataset sst2 --text_arch small8 --m 200 --frac 20 --optimizer sgd --lr 0.005 --lr_schedule cosine --lr_min 0.0005 --T 500 --seed 77 --server_lr 0.1 --shared_server_lr 1.0 --run_name sst2_E7_cosineA_s77
+```
+
+此例第 0、250、500 轮学习率依次为 0.005、0.00275、0.0005。可在 `results.csv` 最后一列 `lr` 及 `summary.json` 的逐轮记录中核对。
+
 ### Switch-Small-8 文本编码器
 
 六个文本任务默认使用 `--text_arch small8`，建议使用 PyTorch 2.6 或更高版本。这里采用参考 Switch-Base-8 的轻量分类编码器，随机初始化，无 Decoder。图像模型保持原配置。复现旧文本模型时在原命令中加 `--text_arch legacy`，使用原来的四专家 Top-2、绝对位置编码和 CLS 分类。旧 YAML 如指定了四专家或 Top-2，也请显式选择 legacy。
