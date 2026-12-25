@@ -167,7 +167,13 @@ python -u algorithms/expert_semantic_bias.py --dataset cifar10 --dim 128 --T 500
 
 ## 5. 常用实验配置
 
-下表列出上述启动命令生效后的配置。公共参数来自 [base.py](algorithms/base.py) 和命令行，HERA 专属参数由 [expert_manifold.py](algorithms/expert_manifold.py) 读取。
+公共参数在 [base.py](algorithms/base.py) 中定义。配置优先级从高到低为显式命令行参数、YAML、算法预设、数据集预设、公共默认值。算法入口决定算法名。用对应脚本的 `--help` 查看可用参数，用 `config_used.yaml` 核对实际配置。
+
+- [HERA（E7）](algorithms/expert_manifold.py) 的 `ALGORITHM_DEFAULTS` 定义 `history_window`、`memory_decay` 和 `max_angle`。
+- [ExpertSemanticBias](algorithms/expert_semantic_bias.py) 的 `ALGORITHM_DEFAULTS` 定义 `acg_beta`、`acg_prox`、`semantic_decay`、`semantic_ridge`、`semantic_warmup`、`semantic_strength` 和 `semantic_max_ratio`，并设置该算法要求的等权聚合和单位步长。以上七项均可在对应入口通过同名命令行选项或 YAML 设置。
+- ExpertFedAvg、ExpertCRAFT 和 ExpertJointCRAFT 沿用公共配置。
+
+复现旧 E7 实验时请注意，过去仅在 YAML 中设置的 E7 专属值会被命令行解析器的默认值覆盖。现在 YAML 值生效。若需复现旧行为，按旧实验的实际记录显式指定参数，例如 `--history_window 10 --memory_decay 0.9 --max_angle 0.35`。
 
 ### CIFAR-10 四种算法共用（其他任务差异见第 2 节）
 

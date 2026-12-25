@@ -40,6 +40,8 @@ from torchvision import datasets, transforms
 
 # 默认实验配置（所有键保持扁平，便于 cfg yaml 和命令行覆盖）。
 DEFAULT_CONFIG = {
+    "dir": "cfgs",
+    "jobid": 0,
     # ---- 实验运行 ----
     "seed": 77,
     "T": 500,
@@ -146,6 +148,17 @@ def set_seed(seed):
     torch.backends.cudnn.deterministic = True
 
 
+def algorithm_defaults(algorithm_name):
+    """Resolve only the selected entry's preset, including programmatic load_cfg calls."""
+    if algorithm_name == "expert_e7":
+        from expert_manifold import ALGORITHM_DEFAULTS
+    elif algorithm_name == "expert_semantic_bias":
+        from expert_semantic_bias import ALGORITHM_DEFAULTS
+    else:
+        return {}
+    return ALGORITHM_DEFAULTS
+
+
 def load_cfg(arg, algorithm_name=None):
     """Load and merge configuration from multiple sources with hierarchical priority."""
     arg_cmd = vars(arg)
@@ -156,7 +169,7 @@ def load_cfg(arg, algorithm_name=None):
             return ""
         return str(raw_alg).lower()
 
-    # Explicit CLI > YAML > dataset preset > common defaults.
+    # Explicit CLI > YAML > algorithm preset > dataset preset > common defaults.
     user = OmegaConf.load(arg.cfg) if getattr(arg, "cfg", None) else OmegaConf.create({})
     cli = {k: v for k, v in arg_cmd.items() if v is not None}
     overrides = OmegaConf.merge(user, cli)
@@ -175,11 +188,6 @@ def load_cfg(arg, algorithm_name=None):
                   weight_decay=0.01 if optimizer == "adamw" else 0.0)
     if name != "cifar10" and (algorithm_name or overrides.get("alg", CRAFT_ALG)) != CRAFT_ALG:
         preset["shared_step_policy"] = "unified"
-    if algorithm_name == "expert_semantic_bias":
-        preset.update(server_lr=1.0, shared_server_lr=1.0, shared_step_policy="unified",
-                      acg_beta=0.85, acg_prox=0.001, expert_rho_mode="uniform",
-                      semantic_decay=0.95, semantic_ridge=0.001, semantic_warmup=10,
-                      semantic_strength=1.0, semantic_max_ratio=0.5)
     if text:
         if overrides.get("text_arch", "small8") != "small8":
             raise ValueError("Only text_arch=small8 is supported")
@@ -194,7 +202,7 @@ def load_cfg(arg, algorithm_name=None):
         preset.update(server_eval_bs=64)
     if overrides.get("aux_loss_coef", 0) and preset.get("text_arch") != "small8":
         raise ValueError("Nonzero aux_loss_coef requires --text_arch small8")
-    cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, overrides)
+    cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, algorithm_defaults(algorithm_name), overrides)
     if text:
         if cfg.top_k != 1 or cfg.num_experts != 8 or cfg.num_heads < 1 or cfg.dim % cfg.num_heads:
             raise ValueError("small8 requires 8 experts, Top-1 and dim divisible by num_heads")
@@ -397,7 +405,7 @@ def get_label(cfg):
 # ============================================================================
 
 
-def args_parser():
+def args_parser(algorithm_name=None):
     """Parse command-line arguments for federated learning experiments."""
     args = argparse.ArgumentParser()
 
@@ -469,11 +477,19 @@ def args_parser():
         help="record how many tokens each expert of each MoE block received, every "
         "round, in summary.json / train.log; default true",
     )
-    args.add_argument("--dir", type=str, default="cfgs", help="Directory for repeat cfg files")
-    args.add_argument("--jobid", type=int, default=0, help="Cluster job ID")
+    args.add_argument("--dir", type=str, help="Directory for repeat cfg files")
+    args.add_argument("--jobid", type=int, help="Cluster job ID")
 
-    args = args.parse_args()
-    return args
+    # Shared keys already have their own parsers. Only register private numeric
+    # options for this entry. Unspecified values must not override YAML.
+    private = {key: value for key, value in algorithm_defaults(algorithm_name).items()
+               if key not in DEFAULT_CONFIG}
+    if private:
+        group = args.add_argument_group(algorithm_name)
+        for key, value in private.items():
+            group.add_argument(f"--{key}", type=type(value), default=argparse.SUPPRESS,
+                               help=f"algorithm default: {value}")
+    return args.parse_args()
 
 
 def str2bool(str):
@@ -3344,7 +3360,7 @@ def run_experiment(cfg, aggregator_builder: Callable):
 
 def main(algorithm_name: str, aggregator_builder: Callable):
     """Common executable entry for every algorithm file under algorithms/."""
-    arg = args_parser()
+    arg = args_parser(algorithm_name)
     cfg = load_cfg(arg, algorithm_name=algorithm_name)
     run_experiment(cfg, aggregator_builder)
     return 0

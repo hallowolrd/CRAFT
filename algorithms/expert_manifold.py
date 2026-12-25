@@ -1,18 +1,23 @@
 """E7: task-gradient-weighted FC alignment and spherical history correction."""
 from __future__ import annotations
 
-import argparse
 import csv
 import math
 import time
 from pathlib import Path
-import sys
 
 import torch
 import torch.nn.functional as F
 
 import base
 from expert_craft import ExpertCRAFT
+
+ALGORITHM_NAME = "expert_e7"
+ALGORITHM_DEFAULTS = {
+    "history_window": 10,
+    "memory_decay": 0.9,
+    "max_angle": 0.35,
+}
 
 EPS = 1e-12
 TOL = 1e-5
@@ -120,9 +125,9 @@ def write_rows(folder, name, rows):
 class ExpertManifold(ExpertCRAFT):
     def __init__(self, cfg, model):
         super().__init__(cfg, model)
-        self.window = int(getattr(cfg, "history_window", 10))
-        self.decay = float(getattr(cfg, "memory_decay", .9))
-        self.cap = float(getattr(cfg, "max_angle", .35))
+        self.window = int(getattr(cfg, "history_window", ALGORITHM_DEFAULTS["history_window"]))
+        self.decay = float(getattr(cfg, "memory_decay", ALGORITHM_DEFAULTS["memory_decay"]))
+        self.cap = float(getattr(cfg, "max_angle", ALGORITHM_DEFAULTS["max_angle"]))
         if self.expert_rho_mode != "sample_count":
             raise ValueError("Require expert_rho_mode=sample_count")
         if not (self.window > 0 and 0 < self.decay <= 1 and 0 <= self.cap <= math.pi/2):
@@ -265,15 +270,8 @@ class ExpertManifold(ExpertCRAFT):
 
 
 def main():
-    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
-    parser.add_argument("--history_window", type=int, default=10)
-    parser.add_argument("--memory_decay", type=float, default=.9)
-    parser.add_argument("--max_angle", type=float, default=.35)
-    args, sys.argv[1:] = parser.parse_known_args()
-    cfg = base.load_cfg(base.args_parser(), algorithm_name="expert_e7")
-    cfg.update(vars(args))
-    base.run_experiment(cfg, ExpertManifold)
+    return base.main(ALGORITHM_NAME, ExpertManifold)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

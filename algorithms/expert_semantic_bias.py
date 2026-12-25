@@ -11,10 +11,28 @@ import torch
 import base
 
 ALGORITHM_NAME = "expert_semantic_bias"
+ALGORITHM_DEFAULTS = {
+    # Full FedACG uses equal weights and unit steps for both parameter groups.
+    "server_lr": 1.0,
+    "shared_server_lr": 1.0,
+    "shared_step_policy": "unified",
+    "expert_rho_mode": "uniform",
+    "acg_beta": 0.85,
+    "acg_prox": 0.001,
+    "semantic_decay": 0.95,
+    "semantic_ridge": 0.001,
+    "semantic_warmup": 10,
+    "semantic_strength": 1.0,
+    "semantic_max_ratio": 0.5,
+}
 
 
 class SemanticRegression:
-    def __init__(self, decay=.95, ridge=.001, warmup=10, strength=1., max_ratio=.5):
+    def __init__(self, decay=ALGORITHM_DEFAULTS["semantic_decay"],
+                 ridge=ALGORITHM_DEFAULTS["semantic_ridge"],
+                 warmup=ALGORITHM_DEFAULTS["semantic_warmup"],
+                 strength=ALGORITHM_DEFAULTS["semantic_strength"],
+                 max_ratio=ALGORITHM_DEFAULTS["semantic_max_ratio"]):
         if not (0 < decay <= 1 and ridge > 0 and warmup >= 1 and
                 strength >= 0 and max_ratio >= 0):
             raise ValueError('Invalid expert semantic regression options')
