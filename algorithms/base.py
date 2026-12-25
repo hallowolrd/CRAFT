@@ -97,7 +97,18 @@ DEFAULT_CONFIG = {
 }
 
 # Classes, official train size, official test size. SST uses sentence roots only.
+# Dataset source and client-side splits. The test split stays on the server.
+_SHORT_TEXT = {
+    "snips": ("monologg/JointBERT/data/snips", ("train", "dev")),
+    "emotion": ("dair-ai/emotion/split", ("train", "validation")),
+    "trec6": ("CogComp/TREC-QC", ("train",)),
+    "subj": ("SetFit/subj", ("train",)),
+}
 DATASETS = {
+    "snips": (7, 13784, 700),
+    "emotion": (6, 18000, 2000),
+    "trec6": (6, 5452, 500),
+    "subj": (2, 8000, 2000),
     "cifar10": (10, 50000, 10000),
     "cifar100": (100, 50000, 10000),
     "cinic10": (10, 180000, 90000),
@@ -108,7 +119,7 @@ DATASETS = {
     "wic": (2, 5428, 638),
     "boolq": (2, 9427, 3270),
 }
-TEXT_LENGTHS = {"agnews": 128, "sst2": 64, "sst5": 64,
+TEXT_LENGTHS = {**dict.fromkeys(_SHORT_TEXT, 64), "agnews": 128, "sst2": 64, "sst5": 64,
                 "obqa": 128, "wic": 128, "boolq": 256}
 SUPPORTED_PROTOCOLS = {f"{name}_official" for name in DATASETS}
 
@@ -174,7 +185,7 @@ def load_cfg(arg, algorithm_name: str):
     if optimizer not in ("adamw", "sgd"):
         raise ValueError("optimizer must be adamw or sgd")
     preset = dict(model=model, data_protocol=f"{name}_official",
-                  min_samples=5 if small or paired else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
+                  min_samples=5 if small or paired or name in _SHORT_TEXT else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
                   weight_decay=0.01 if optimizer == "adamw" else 0.0)
     if name != "cifar10":
         preset["shared_step_policy"] = "unified"
@@ -522,7 +533,7 @@ def _normalize_dataset_name(dataset_name):
     if dataset_name is None:
         return dataset_name
     name = re.sub(r"[-_ ]", "", str(dataset_name).lower())
-    return "obqa" if name == "openbookqa" else name
+    return {"openbookqa": "obqa", "trec": "trec6"}.get(name, name)
 
 
 def _as_numpy(array_like):
@@ -918,7 +929,24 @@ _SST = "https://raw.githubusercontent.com/harvardnlp/sent-conv-torch/master/data
 _GLUE_SST2 = "https://huggingface.co/datasets/nyu-mll/glue/resolve/main/sst2/"
 _OPENBOOK = "https://huggingface.co/datasets/allenai/openbookqa/resolve/main/"
 _SUPERGLUE = "https://huggingface.co/datasets/aps/super_glue/resolve/main/"
+_SNIPS = "https://cdn.jsdelivr.net/gh/monologg/JointBERT@master/data/snips/"
+_EMOTION = "https://huggingface.co/datasets/dair-ai/emotion/resolve/main/split/"
+_TREC6 = "https://cogcomp.seas.upenn.edu/Data/QA/QC/"
+_SUBJ = "https://huggingface.co/datasets/SetFit/subj/resolve/main/"
 _TEXT_FILES = {
+    "snips/dev/label": (_SNIPS, "9c1dd041216f647bcfca838aaf1a48eb5781e4404256d31ff07cd38a5436c52f"),
+    "snips/dev/seq.in": (_SNIPS, "64e0f6d8ad8aab3a3828164d7d53731a0993d3ca1aed437ceaca6d3d568d410e"),
+    "snips/test/label": (_SNIPS, "37a26da3ad079bb41c42c85a3a8f827eb47efec4c5917ce5d08f4b2736e4f830"),
+    "snips/test/seq.in": (_SNIPS, "c1e341173fcea2951a8ca371956a6f81c76de87b9583c62eb87edd6158fa3a7c"),
+    "snips/train/label": (_SNIPS, "bfd7df6cf9dd76c5da5d8b61bc85f90386197bdd3d7510c1d324c051537b962f"),
+    "snips/train/seq.in": (_SNIPS, "04ad1e3f2121d83c6478f9a4b17d2dbdc21d06d6127f73cb7af835ed733f9855"),
+    "emotion/test-00000-of-00001.parquet": (_EMOTION, "6f8407fa1ca9c310f55781f082ed73812f6551e8dda2c61973123a121869245b"),
+    "emotion/train-00000-of-00001.parquet": (_EMOTION, "10817f0f2ea42358bc62f69a09dfb8bd71701727df6d5a387bea742f3ea06417"),
+    "emotion/validation-00000-of-00001.parquet": (_EMOTION, "c70f0e660b5ebd1ea9a37d2a851f516f08a6d6477cdfc11be204e22a2f1102fd"),
+    "trec6/TREC_10.label": (_TREC6, "033f22c028c2bbba9ca682f68ffe204dc1aa6e1cf35dd6207f2d4ca67f0d0e8e"),
+    "trec6/train_5500.label": (_TREC6, "9e4c8bdcaffb96ed61041bd64b564183d52793a8e91d84fc3a8646885f466ec3"),
+    "subj/test.jsonl": (_SUBJ, "d8fafc2b8d3a3b25f8db737915acece988421ee2d2461080f926ceab26ff96f6"),
+    "subj/train.jsonl": (_SUBJ, "2bf604a266b0c8511313ecee1e833661eadb71174bf6f5c193bd6e5907694bf7"),
     "boolq/train-00000-of-00001.parquet": (_SUPERGLUE, "41e2ce07ac0d3bcd411bd4b6326bab2cff5fa67bacdbbcea74bb9e001ec635d3"),
     "boolq/validation-00000-of-00001.parquet": (_SUPERGLUE, "f46438b8cce048184552a2bfcdb8252eadb3a2602f0c22334caccd9b6ea547d6"),
     "main/validation-00000-of-00001.parquet": (_OPENBOOK, "35370b9cfee8c1ff325ccc74adc434d12c47ca0ac3244aa87f3fa77069285206"),
@@ -943,7 +971,9 @@ def _text_file(root, name):
     prefix, digest = _TEXT_FILES[name]
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists():
-        torch.hub.download_url_to_file(prefix + name, str(path), hash_prefix=digest)
+        # New tasks have separate cache directories even when upstream names coincide.
+        remote = name.split("/", 1)[1] if name.partition("/")[0] in _SHORT_TEXT else name
+        torch.hub.download_url_to_file(prefix + remote, str(path), hash_prefix=digest)
     if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError(f"Unexpected contents of {path}. Check the dataset cache.")
     return path
@@ -959,6 +989,41 @@ def _text_examples(stream, name):
             yield sentence, int(label)
     else:
         raise ValueError(f"Unsupported text file format for {name}")
+
+
+_SNIPS_INTENTS = ("AddToPlaylist", "BookRestaurant", "GetWeather", "PlayMusic",
+                  "RateBook", "SearchCreativeWork", "SearchScreeningEvent")
+_TREC_COARSE = ("ABBR", "ENTY", "DESC", "HUM", "LOC", "NUM")
+
+
+def _short_examples(root, name, split):
+    def source(filename):
+        return _text_file(root, f"{name}/{filename}")
+
+    if name == "snips":
+        texts = source(f"{split}/seq.in").read_text(encoding="utf-8").splitlines()
+        intents = source(f"{split}/label").read_text(encoding="utf-8").splitlines()
+        for text, intent in zip(texts, intents, strict=True):
+            yield text, _SNIPS_INTENTS.index(intent.strip())
+    elif name == "emotion":
+        import pyarrow.parquet as pq
+
+        data = pq.read_table(source(f"{split}-00000-of-00001.parquet"), columns=["text", "label"])
+        yield from zip(data["text"].to_pylist(), data["label"].to_pylist(), strict=True)
+    elif name == "trec6":
+        filename = {"train": "train_5500.label", "test": "TREC_10.label"}[split]
+        with source(filename).open(encoding="latin-1") as stream:
+            for line in stream:
+                # Remove both coarse and fine labels before tokenization.
+                tag, question = line.strip().split(maxsplit=1)
+                yield question, _TREC_COARSE.index(tag.split(":")[0])
+    elif name == "subj":
+        with source(f"{split}.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                yield row["text"], row["label"]
+    else:
+        raise ValueError(f"Unsupported short text dataset: {name}")
 
 
 def _glue_sst2_examples(root, split):
@@ -1093,6 +1158,23 @@ def _load_text(cfg, root):
     if tokenizer.token_to_id("[PAD]") != 0 or tokenizer.get_vocab_size() != cfg.vocab_size:
         raise ValueError("Expected the bert-base-uncased vocabulary with PAD=0")
     cfg.tokenizer = "google-bert/bert-base-uncased"
+
+    if cfg.dataset in _SHORT_TEXT:
+        cfg.dataset_source, splits = _SHORT_TEXT[cfg.dataset]
+        cfg.train_splits = list(splits)
+        cfg.server_eval_split = "test"
+
+        def records(parts):
+            for split in parts:
+                for text, label in _short_examples(root, cfg.dataset, split):
+                    if not text.strip() or not 0 <= label < cfg.num_classes:
+                        raise ValueError(f"Invalid {cfg.dataset} example in {split}")
+                    yield text, label
+
+        train = TextDataset(records(splits), tokenizer, cfg.max_length)
+        test = TextDataset(records(["test"]), tokenizer, cfg.max_length)
+        cfg.length_stats = {"train": train.stats, "test": test.stats}
+        return train, test
 
     if cfg.dataset in ("obqa", "wic", "boolq"):
         obqa = cfg.dataset == "obqa"

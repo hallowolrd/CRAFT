@@ -40,6 +40,10 @@ python -u algorithms/expert_manifold.py --dataset sst5 --shared_server_lr 1.0 --
 python -u algorithms/expert_manifold.py --dataset obqa --shared_server_lr 1.0 --run_name E7_obqa
 python -u algorithms/expert_manifold.py --dataset wic --shared_server_lr 1.0 --run_name E7_wic
 python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 --run_name E7_boolq
+python -u algorithms/expert_manifold.py --dataset snips --shared_server_lr 1.0 --run_name E7_snips
+python -u algorithms/expert_manifold.py --dataset emotion --shared_server_lr 1.0 --run_name E7_emotion
+python -u algorithms/expert_manifold.py --dataset trec6 --shared_server_lr 1.0 --run_name E7_trec6
+python -u algorithms/expert_manifold.py --dataset subj --shared_server_lr 1.0 --run_name E7_subj
 ```
 
 ### 数据集默认配置
@@ -55,12 +59,21 @@ python -u algorithms/expert_manifold.py --dataset boolq --shared_server_lr 1.0 -
 | OpenBookQA | switch_transformer | 5,457 / 500 | 128 / 选项 | 200 / 20 | 5 | AdamW / 0.0003 |
 | WiC | switch_transformer | 5,428 / 638 | 128 | 200 / 20 | 5 | AdamW / 0.0003 |
 | BoolQ | switch_transformer | 9,427 / 3,270 | 256 | 200 / 20 | 5 | AdamW / 0.0003 |
+| SNIPS | switch_transformer | 13,784 / 700 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
+| Emotion | switch_transformer | 18,000 / 2,000 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
+| TREC-6 | switch_transformer | 5,452 / 500 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
+| SUBJ | switch_transformer | 8,000 / 2,000 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
 
+- 新增的四个单文本任务均使用独立 test 评估。训练样本来源记录在 `config_used.yaml` 的 `train_splits` 中。
+  - [SNIPS](https://github.com/monologg/JointBERT/tree/master/data/snips) 仅用意图分类的 7 个标签，逐行对齐 `seq.in` 和 `label`。合并 train（13,084）和 dev（700）。
+  - [Emotion](https://huggingface.co/datasets/dair-ai/emotion/tree/main/split) 采用 6 类 split 版本，合并 train（16,000）和 validation（2,000），需要 pyarrow。
+  - [TREC-6](https://cogcomp.seas.upenn.edu/Data/QA/QC/) 接受 `trec6`、`trec-6` 或 `trec`。仅取冒号前的粗类别，输入中去除完整标签。
+  - [SUBJ](https://huggingface.co/datasets/SetFit/subj) 使用 SetFit 固定的 8,000 / 2,000 划分，0 为客观，1 为主观。
 - 仅划分训练集，服务器按原有流程每轮评估测试集。CIFAR-100 使用 100 个细分类别。
 - [AG News](https://github.com/mhjabreel/CharCnn_Keras/tree/master/data/ag_news_csv) 将新闻标题和描述用空格拼接。SST-5 使用 [Stanford 完整句子划分的文本镜像](https://github.com/harvardnlp/sent-conv-torch/tree/master/data)，先将 8,544 条 train 和 1,101 条 dev 合并，再将全部 9,645 条样本划分给客户端。服务器仅使用原始 test 的 2,210 条样本评估。
 - `sst2` 使用 [GLUE SST-2](https://huggingface.co/datasets/nyu-mll/glue/tree/main/sst2)，需要 pyarrow。全部 67,349 条 train 样本分配给客户端，不另划验证集。服务器使用 872 条 validation 样本评估，不下载隐藏标签的 test。日志中的测试准确率对应 GLUE SST-2 dev accuracy。建议报告预先指定轮次的结果，避免按评估集最高分选轮次。
 - 使用 [bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) 的 WordPiece 分词器，模型参数随机初始化。最大长度含 CLS 与 SEP，超长文本保留 SEP。批内动态补齐，注意力屏蔽补齐键，路由和专家统计跳过补齐位置。默认对所有有效位置（含特殊符号）取平均。
-- 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载需要访问 GitHub 原始文件和 Hugging Face。仅训练图像时可省略 tokenizers 依赖。
+- 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载按任务访问 Hugging Face、GitHub、jsDelivr 或 CogComp。仅训练图像时可省略 tokenizers 依赖。
 - 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
 - `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
 
@@ -76,7 +89,7 @@ python -u algorithms/expert_manifold.py --dataset sst2 --text_arch small8 --m 20
 
 ### Switch-Small-8 文本编码器
 
-六个文本任务统一使用 Switch-Small-8，原命令中的 `--text_arch small8` 可保留或省略。建议使用 PyTorch 2.6 或更高版本。该轻量分类编码器参考 Switch-Base-8，随机初始化，无 Decoder。旧版文本实验可在提交 [57ace77](https://github.com/hallowolrd/CRAFT/tree/57ace7707578d88769ff14f0cb92dcb36463d24d) 上复现。
+文本任务统一使用 Switch-Small-8，原命令中的 `--text_arch small8` 可保留或省略。建议使用 PyTorch 2.6 或更高版本。该轻量分类编码器参考 Switch-Base-8，随机初始化，无 Decoder。旧版文本实验可在提交 [57ace77](https://github.com/hallowolrd/CRAFT/tree/57ace7707578d88769ff14f0cb92dcb36463d24d) 上复现。
 
 - 6 层、隐藏维度 128、4 个注意力头、FFN 维度 512。第 2、4、6 层各有 8 个专家。采用 RMSNorm、共享双向相对位置偏置（32 桶）、缩放点积注意力、无偏置 ReLU FFN、Dropout 0.1。
 - 每个有效 token 在每个稀疏层分派一次，保留 FP32 Router 的原始 Top-1 softmax 概率，无容量限制。每层负载均衡损失为 8 乘以专家分派比例与平均概率的内积。
