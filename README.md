@@ -59,10 +59,10 @@ python -u algorithms/expert_manifold.py --dataset subj --shared_server_lr 1.0 --
 | OpenBookQA | switch_transformer | 5,457 / 500 | 128 / 选项 | 200 / 20 | 5 | AdamW / 0.0003 |
 | WiC | switch_transformer | 5,428 / 638 | 128 | 200 / 20 | 5 | AdamW / 0.0003 |
 | BoolQ | switch_transformer | 9,427 / 3,270 | 256 | 200 / 20 | 5 | AdamW / 0.0003 |
-| SNIPS | switch_transformer | 13,784 / 700 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
-| Emotion | switch_transformer | 18,000 / 2,000 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
-| TREC-6 | switch_transformer | 5,452 / 500 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
-| SUBJ | switch_transformer | 8,000 / 2,000 | 64 | 200 / 20 | 5 | AdamW / 0.0003 |
+| SNIPS | switch_transformer | 13,784 / 700 | 64 | 200 / 20 | 5 | SGD / 0.005 |
+| Emotion | switch_transformer | 18,000 / 2,000 | 64 | 200 / 20 | 5 | SGD / 0.005 |
+| TREC-6 | switch_transformer | 5,452 / 500 | 64 | 200 / 20 | 5 | SGD / 0.005 |
+| SUBJ | switch_transformer | 8,000 / 2,000 | 64 | 200 / 20 | 5 | SGD / 0.005 |
 
 - 新增的四个单文本任务均使用独立 test 评估。训练样本来源记录在 `config_used.yaml` 的 `train_splits` 中。
   - [SNIPS](https://github.com/monologg/JointBERT/tree/master/data/snips) 仅用意图分类的 7 个标签，逐行对齐 `seq.in` 和 `label`。合并 train（13,084）和 dev（700）。

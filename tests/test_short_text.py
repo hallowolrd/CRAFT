@@ -21,6 +21,10 @@ def test_short_task_setup(alias, name, counts, splits):
         assert cfg.dataset == name and base.DATASETS[name] == counts
         assert base._SHORT_TEXT[name][1] == splits
         assert (cfg.m, cfg.frac, cfg.min_samples) == (200, 20, 5)
+        assert (cfg.optimizer, cfg.lr, cfg.weight_decay) == ("sgd", 0.005, 0.0)
+        assert (cfg.T, cfg.seed, cfg.partition, cfg.dir_alpha) == (500, 77, "dir", 0.1)
+        assert (cfg.E, cfg.bs, cfg.server_eval_bs) == (1, 20, 256)
+        assert (cfg.lr_schedule, cfg.lr_decay) == ("exp", 0.999)
         assert (cfg.num_classes, cfg.max_length, cfg.text_arch) == (counts[0], 64, "small8")
 
 

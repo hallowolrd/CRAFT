@@ -181,7 +181,7 @@ def load_cfg(arg, algorithm_name: str):
     small = name in ("sst2", "sst5")
     paired = name in ("obqa", "wic", "boolq")
     model = "switch_transformer" if text else "switch_vit"
-    optimizer = str(overrides.get("optimizer", "adamw" if text else "sgd")).lower()
+    optimizer = str(overrides.get("optimizer", "adamw" if text and name not in _SHORT_TEXT else "sgd")).lower()
     if optimizer not in ("adamw", "sgd"):
         raise ValueError("optimizer must be adamw or sgd")
     preset = dict(model=model, data_protocol=f"{name}_official",
