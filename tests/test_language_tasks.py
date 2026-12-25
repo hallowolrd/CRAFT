@@ -23,14 +23,21 @@ def tokenizer():
 @pytest.mark.parametrize("name,canonical,limit,partition", [
     ("OpenBookQA", "obqa", 128, "dir"), ("WiC", "wic", 128, "dir"),
     ("BoolQ", "boolq", 256, "dir"), ("sst2", "sst2", 64, "dir"),
+    ("sst5", "sst5", 64, "dir"), ("agnews", "agnews", 128, "dir"),
 ])
 def test_task_defaults(name, canonical, limit, partition):
     cfg = base.load_cfg(Namespace(dataset=name), algorithm_name="expert_e7")
     assert (cfg.dataset, cfg.max_length, cfg.partition) == (canonical, limit, partition)
-    assert cfg.model == "switch_transformer" and cfg.min_samples == 5
-    assert (cfg.m, cfg.frac) == ((100, 10) if name == "sst2" else (200, 20))
+    assert cfg.model == "switch_transformer" and cfg.min_samples == (20 if name == "agnews" else 5)
+    assert (cfg.m, cfg.frac) == (200, 20)
+    assert (cfg.optimizer, cfg.lr, cfg.weight_decay) == ("sgd", 0.005, 0.0)
     cfg = base.load_cfg(Namespace(dataset=name, m=50, frac=7, dir_alpha=.3), algorithm_name="expert_e7")
     assert (cfg.m, cfg.frac, cfg.dir_alpha) == (50, 7, .3)
+
+
+def test_explicit_adamw_defaults():
+    cfg = base.load_cfg(Namespace(dataset="sst2", optimizer="adamw"), algorithm_name="expert_e7")
+    assert (cfg.optimizer, cfg.lr, cfg.weight_decay) == ("adamw", 0.0003, 0.01)
 
 
 def test_wic_keeps_both_marked_occurrences(tokenizer):

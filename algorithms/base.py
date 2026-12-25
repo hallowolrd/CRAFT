@@ -181,7 +181,7 @@ def load_cfg(arg, algorithm_name: str):
     small = name in ("sst2", "sst5")
     paired = name in ("obqa", "wic", "boolq")
     model = "switch_transformer" if text else "switch_vit"
-    optimizer = str(overrides.get("optimizer", "adamw" if text and name not in _SHORT_TEXT else "sgd")).lower()
+    optimizer = str(overrides.get("optimizer", "sgd")).lower()
     if optimizer not in ("adamw", "sgd"):
         raise ValueError("optimizer must be adamw or sgd")
     preset = dict(model=model, data_protocol=f"{name}_official",
@@ -197,8 +197,6 @@ def load_cfg(arg, algorithm_name: str):
                       aux_loss_coef=0.01)
     elif "text_arch" in overrides:
         raise ValueError("text_arch only applies to text datasets")
-    if not paired:
-        preset.update(m=100 if small else 200, frac=10 if small else 20)
     if name in ("obqa", "boolq"):
         preset.update(server_eval_bs=64)
     if overrides.get("aux_loss_coef", 0) and preset.get("text_arch") != "small8":

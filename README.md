@@ -53,12 +53,12 @@ python -u algorithms/expert_manifold.py --dataset subj --shared_server_lr 1.0 --
 | CIFAR-10 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | CINIC-10 | switch_vit | 180,000 / 90,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
 | CIFAR-100 | switch_vit | 50,000 / 10,000 | 65 | 200 / 20 | 20 | SGD / 0.005 |
-| AG News | switch_transformer | 120,000 / 7,600 | 128 | 200 / 20 | 20 | AdamW / 0.0003 |
-| SST-2 | switch_transformer | 67,349 / 872 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
-| SST-5 | switch_transformer | 9,645 / 2,210 | 64 | 100 / 10 | 5 | AdamW / 0.0003 |
-| OpenBookQA | switch_transformer | 5,457 / 500 | 128 / 选项 | 200 / 20 | 5 | AdamW / 0.0003 |
-| WiC | switch_transformer | 5,428 / 638 | 128 | 200 / 20 | 5 | AdamW / 0.0003 |
-| BoolQ | switch_transformer | 9,427 / 3,270 | 256 | 200 / 20 | 5 | AdamW / 0.0003 |
+| AG News | switch_transformer | 120,000 / 7,600 | 128 | 200 / 20 | 20 | SGD / 0.005 |
+| SST-2 | switch_transformer | 67,349 / 872 | 64 | 200 / 20 | 5 | SGD / 0.005 |
+| SST-5 | switch_transformer | 9,645 / 2,210 | 64 | 200 / 20 | 5 | SGD / 0.005 |
+| OpenBookQA | switch_transformer | 5,457 / 500 | 128 / 选项 | 200 / 20 | 5 | SGD / 0.005 |
+| WiC | switch_transformer | 5,428 / 638 | 128 | 200 / 20 | 5 | SGD / 0.005 |
+| BoolQ | switch_transformer | 9,427 / 3,270 | 256 | 200 / 20 | 5 | SGD / 0.005 |
 | SNIPS | switch_transformer | 13,784 / 700 | 64 | 200 / 20 | 5 | SGD / 0.005 |
 | Emotion | switch_transformer | 18,000 / 2,000 | 64 | 200 / 20 | 5 | SGD / 0.005 |
 | TREC-6 | switch_transformer | 5,452 / 500 | 64 | 200 / 20 | 5 | SGD / 0.005 |
@@ -74,7 +74,7 @@ python -u algorithms/expert_manifold.py --dataset subj --shared_server_lr 1.0 --
 - `sst2` 使用 [GLUE SST-2](https://huggingface.co/datasets/nyu-mll/glue/tree/main/sst2)，需要 pyarrow。全部 67,349 条 train 样本分配给客户端，不另划验证集。服务器使用 872 条 validation 样本评估，不下载隐藏标签的 test。日志中的测试准确率对应 GLUE SST-2 dev accuracy。建议报告预先指定轮次的结果，避免按评估集最高分选轮次。
 - 使用 [bert-base-uncased](https://huggingface.co/google-bert/bert-base-uncased) 的 WordPiece 分词器，模型参数随机初始化。最大长度含 CLS 与 SEP，超长文本保留 SEP。批内动态补齐，注意力屏蔽补齐键，路由和专家统计跳过补齐位置。默认对所有有效位置（含特殊符号）取平均。
 - 文本文件与分词器缓存在 `dataset/text/`，加载时校验文件摘要。可通过 `--dataset_root` 指定缓存根目录。首次下载按任务访问 Hugging Face、GitHub、jsDelivr 或 CogComp。仅训练图像时可省略 tokenizers 依赖。
-- 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。AdamW 默认权重衰减 0.01，SGD 默认 0。每次客户端局部训练重新创建优化器。文本的优化器、学习率为预实验候选值。
+- 可用 `--m`、`--frac`、`--min_samples`、`--max_length`、`--optimizer`、`--lr`、`--weight_decay` 覆盖预设。所有数据集默认使用 SGD，初始学习率 0.005，权重衰减 0，按轮指数衰减（系数 0.999）。显式选择 AdamW 时，初始学习率默认 0.0003，权重衰减默认 0.01。每次客户端局部训练重新创建优化器。
 - `--T 500` 沿用历史计数方式，轮次编号从 0 到 500，包含第 0 轮更新。用 `--T 0` 可跑一次更新和评估。
 
 ### 按通信轮次调整本地学习率
