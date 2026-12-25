@@ -48,3 +48,23 @@ def test_shared_only(monkeypatch, name):
     assert "history_window" not in cfg and "semantic_strength" not in cfg
     with pytest.raises(SystemExit):
         parse(monkeypatch, name, "--semantic_strength", "2")
+
+
+@pytest.mark.parametrize("name", ["expert_fedavg", "expert_craft", "expert_joint_craft",
+                                  e7.ALGORITHM_NAME, semantic.ALGORITHM_NAME])
+def test_entry_owns_algorithm_identity(monkeypatch, tmp_path, name):
+    path = tmp_path / "old.yaml"
+    path.write_text("alg: craft\n")
+    baseline = parse(monkeypatch, name)
+    assert parse(monkeypatch, name, "--cfg", str(path)).alg == name
+    assert parse(monkeypatch, name, "--alg", "fedavg").alg == name
+    expected = "unified" if name == semantic.ALGORITHM_NAME else "legacy"
+    assert baseline.shared_step_policy == expected
+    assert parse(monkeypatch, name, "--dataset", "sst2").shared_step_policy == "unified"
+    assert parse(monkeypatch, name, "--shared_server_lr", "1").shared_step_policy == "unified"
+
+
+def test_new_entry_needs_no_whitelist(monkeypatch):
+    assert parse(monkeypatch, "custom_expert").alg == "custom_expert"
+    with pytest.raises(ValueError, match="algorithm_name"):
+        parse(monkeypatch, "")

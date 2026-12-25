@@ -23,7 +23,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pytz
@@ -51,8 +51,7 @@ DEFAULT_CONFIG = {
     "log_clients": True,
     "save_freq": 25,
 
-    # ---- 算法 / 数据集 / 模型 ----
-    "alg": "craft",  # 运行时由算法入口脚本覆盖
+    # ---- 数据集 / 模型 ----
     "dataset": "cifar10",
     "model": "switch_vit",
     "data_protocol": "cifar10_official",
@@ -97,12 +96,6 @@ DEFAULT_CONFIG = {
     "lr_min": 0.0,
 }
 
-CRAFT_ALG = "craft"
-SUPPORTED_ALGS = {
-    CRAFT_ALG,
-    "fedavg",
-    "expert_craft",
-}
 # Classes, official train size, official test size. SST uses sentence roots only.
 DATASETS = {
     "cifar10": (10, 50000, 10000),
@@ -159,15 +152,12 @@ def algorithm_defaults(algorithm_name):
     return ALGORITHM_DEFAULTS
 
 
-def load_cfg(arg, algorithm_name=None):
-    """Load and merge configuration from multiple sources with hierarchical priority."""
+def load_cfg(arg, algorithm_name: str):
+    """The entry script owns the algorithm identity, including when reusing old YAML."""
+    if not isinstance(algorithm_name, str) or not algorithm_name.strip():
+        raise ValueError("An algorithm_name is required from the entry script")
+    algorithm_name = algorithm_name.strip().lower()
     arg_cmd = vars(arg)
-
-    def _parse_alg_name(raw_alg):
-        """Normalize algorithm names for config lookup."""
-        if not raw_alg:
-            return ""
-        return str(raw_alg).lower()
 
     # Explicit CLI > YAML > algorithm preset > dataset preset > common defaults.
     user = OmegaConf.load(arg.cfg) if getattr(arg, "cfg", None) else OmegaConf.create({})
@@ -186,7 +176,7 @@ def load_cfg(arg, algorithm_name=None):
     preset = dict(model=model, data_protocol=f"{name}_official",
                   min_samples=5 if small or paired else 20, lr=0.0003 if optimizer == "adamw" else 0.005,
                   weight_decay=0.01 if optimizer == "adamw" else 0.0)
-    if name != "cifar10" and (algorithm_name or overrides.get("alg", CRAFT_ALG)) != CRAFT_ALG:
+    if name != "cifar10":
         preset["shared_step_policy"] = "unified"
     if text:
         if overrides.get("text_arch", "small8") != "small8":
@@ -234,25 +224,12 @@ def load_cfg(arg, algorithm_name=None):
     if paired and cfg.max_length < (9 if name == "wic" else 5):
         raise ValueError(f"Insufficient --max_length for {name}")
 
-    if algorithm_name:
-        # 算法入口脚本决定算法名，忽略 cfg / --alg 中的旧值。
-        cfg.alg = _parse_alg_name(algorithm_name)
-    else:
-        cfg_alg = str(getattr(cfg, "alg", "")).lower()
-        cfg_alg_base = _parse_alg_name(cfg_alg)
-        if cfg_alg_base not in SUPPORTED_ALGS:
-            raise ValueError(
-                f"Unsupported algorithm: {cfg.alg}. Supported algorithms: craft, fedavg, "
-                "expert_craft."
-            )
-        cfg.alg = cfg_alg_base
+    cfg.alg = algorithm_name
 
     if arg_cmd.get("shared_server_lr") is not None:
         cfg.shared_step_policy = "unified"
     if cfg.shared_step_policy not in ("legacy", "unified"):
         raise ValueError("shared_step_policy must be legacy or unified")
-    if cfg.alg == CRAFT_ALG and cfg.shared_step_policy == "unified":
-        raise ValueError("Full-model CRAFT has no shared FedAvg step. Use expert_craft.")
 
     cfg_protocol = str(getattr(cfg, "data_protocol", "") or "").lower()
     if cfg_protocol != f"{name}_official":
@@ -418,8 +395,9 @@ def args_parser(algorithm_name=None):
         "--run_name", "--run-name", dest="run_name", type=str,
         help="run directory name under output_dir (default: auto = algorithm name)",
     )
-    args.add_argument("--alg", type=str, help="FL algorithm (overridden by the entry script)")
-    args.add_argument("--server_lr", type=float, help="Expert step (all tensors for full CRAFT)")
+    # Accept old launch commands without advertising an algorithm selector.
+    args.add_argument("--alg", type=str, help=argparse.SUPPRESS)
+    args.add_argument("--server_lr", type=float, help="Expert aggregation step")
     args.add_argument("--shared_server_lr", type=float,
                       help="Explicit shared FedAvg step for all split baselines, including FedAvg")
     args.add_argument("--bs", type=int, help="size of local mini-batches")
@@ -1656,7 +1634,7 @@ def needs_activation_counts(cfg):
     """Return True when the round needs per-expert token dispatch counts.
 
     ``log_expert_dispatch`` (on by default) records the counts for every
-    algorithm, so a plain ``fedavg`` run also gets its routing statistics.
+    algorithm, so an ``expert_fedavg`` run also gets its routing statistics.
     Token-based rho modes also require counts. Other algorithms may set
     ``requires_activation_counts = True`` on their aggregator class.
     """
@@ -2483,7 +2461,7 @@ class CRAFTBase(Aggregator):
     提供：
       * 扁平化状态切片的构建（按层分组）；
       * 每个 group 的 CRAFT 投影求解 ``_solve_layer_group_update``；
-      * 客户端更新堆叠、权重归一化、整模型状态写回；
+      * 分组更新堆叠与客户端权重归一化；
       * 通用 group 划分（expert/shared）供各算法重用。
     """
 
@@ -2491,39 +2469,11 @@ class CRAFTBase(Aggregator):
         """Initialize CRAFT state reused across communication rounds."""
         self.cfg = cfg
         self.reference_state = copy.deepcopy(model.state_dict())
-        self.server_step_size = float(getattr(cfg, "server_lr", 1.0))
         self.state_specs: List[_StateTensorSpec] = []
         self.flat_update_size = 0
-        self.previous_aggregate_update: Optional[torch.Tensor] = None
         self.layer_group_slices = self._build_layer_group_slices(model)
 
     # ------------------------------------------------------------------ solver
-    def _compute_layerwise_craft_update(
-        self,
-        client_update_matrix: torch.Tensor,
-        selected_client_weights: torch.Tensor,
-        normalize_weights: bool = True,
-    ) -> torch.Tensor:
-        """Compute the flattened CRAFT update by solving each layer group."""
-        layer_updates = []
-        for layer_slice in self.layer_group_slices:
-            previous_layer_update = (
-                self.previous_aggregate_update[layer_slice]
-                if self.previous_aggregate_update is not None
-                else None
-            )
-            layer_update = self._solve_layer_group_update(
-                layer_client_updates=client_update_matrix[:, layer_slice],
-                selected_client_weights=selected_client_weights,
-                previous_layer_update=previous_layer_update,
-                normalize_weights=normalize_weights,
-            )
-            layer_updates.append(layer_update)
-
-        aggregate_update = torch.cat(layer_updates)
-        self.previous_aggregate_update = aggregate_update.detach().clone()
-        return aggregate_update
-
     def _solve_layer_group_update(
         self,
         layer_client_updates: torch.Tensor,
@@ -2609,31 +2559,6 @@ class CRAFTBase(Aggregator):
             return previous_layer_update / previous_update_norm
         return like.new_zeros(layer_width)
 
-    def _apply_server_update(
-        self,
-        current_state: Dict[str, torch.Tensor],
-        aggregate_update: torch.Tensor,
-    ) -> Dict[str, torch.Tensor]:
-        """Restore and apply the flattened server update to the model state."""
-        if aggregate_update.numel() != self.flat_update_size:
-            raise ValueError(
-                "Aggregate update has incompatible size: "
-                f"{aggregate_update.numel()} != {self.flat_update_size}"
-            )
-
-        next_state: Dict[str, torch.Tensor] = {
-            name: tensor.detach().clone() for name, tensor in current_state.items()
-        }
-        cursor = 0
-        for spec in self.state_specs:
-            update_block = aggregate_update[cursor : cursor + spec.numel].view(spec.shape)
-            cursor += spec.numel
-
-            target_tensor = current_state[spec.name]
-            scaled_update = (self.server_step_size * update_block).to(target_tensor.device)
-            next_state[spec.name] = target_tensor - scaled_update
-        return next_state
-
     # ------------------------------------------------------------- client data
     @staticmethod
     def _resolve_selected_client_ids(num_clients: int, res_clients: dict) -> List[int]:
@@ -2646,48 +2571,6 @@ class CRAFTBase(Aggregator):
         if not selected_client_ids:
             raise ValueError("CRAFT aggregation requires at least one selected client.")
         return selected_client_ids
-
-    def _stack_client_updates(
-        self,
-        client_state_by_id: Dict[int, Dict[str, torch.Tensor]],
-        current_state: Dict[str, torch.Tensor],
-        selected_client_ids: Iterable[int],
-        device: torch.device,
-    ) -> torch.Tensor:
-        """
-        Build one flattened update row per selected client.
-
-        For client i, the row is:
-            vec(theta_t - theta_i^{t,K_i})
-        """
-        selected_client_ids = list(selected_client_ids)
-        missing_client_ids = [
-            client_id for client_id in selected_client_ids if client_id not in client_state_by_id
-        ]
-        if missing_client_ids:
-            raise KeyError(f"Missing local model states for clients: {missing_client_ids}")
-
-        return torch.stack(
-            [
-                self._client_update_vector(client_state_by_id[client_id], current_state, device)
-                for client_id in selected_client_ids
-            ],
-            dim=0,
-        )
-
-    def _client_update_vector(
-        self,
-        client_state: Dict[str, torch.Tensor],
-        current_state: Dict[str, torch.Tensor],
-        device: torch.device,
-    ) -> torch.Tensor:
-        """Flatten a client's delta from the current global state."""
-        chunks = []
-        for spec in self.state_specs:
-            global_tensor = current_state[spec.name].to(device)
-            client_tensor = client_state[spec.name].to(device)
-            chunks.append((global_tensor - client_tensor).reshape(-1))
-        return torch.cat(chunks)
 
     def _make_selected_client_weights(
         self,
