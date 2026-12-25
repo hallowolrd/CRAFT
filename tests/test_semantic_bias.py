@@ -19,11 +19,10 @@ def setup_server(tmp_path, dataset, **opts):
     return base.Server(cfg, build_aggregator)
 
 
-@pytest.mark.parametrize("dataset", list(base.DATASETS) + ["legacy"])
+@pytest.mark.parametrize("dataset", list(base.DATASETS))
 def test_local_round(tmp_path, dataset):
     torch.manual_seed(77)
-    server = (setup_server(tmp_path, "sst2", text_arch="legacy") if dataset == "legacy"
-              else setup_server(tmp_path, dataset))
+    server = setup_server(tmp_path, dataset)
     cfg = server.cfg
     assert cfg.server_lr == cfg.shared_server_lr == 1.
     if cfg.dataset in base.TEXT_LENGTHS:
@@ -40,7 +39,7 @@ def test_local_round(tmp_path, dataset):
     assert all(m[:, 1:].sum() == 0 for m in masses)
     if server.algorithm.cls_pool:
         assert masses[-1].sum().item() == pytest.approx(1.)
-        assert masses[0].sum().item() == pytest.approx(2 if dataset == "legacy" else 65)
+        assert masses[0].sum().item() == pytest.approx(65)
     else:
         assert 0 < masses[-1].sum() <= (8 if dataset == "obqa" else 2)
     mean = {k: (v + uploads["models"][1][k]) / 2 for k, v in uploads["models"][0].items()}

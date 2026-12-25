@@ -1,6 +1,6 @@
 """CRAFT federated learning 公共基础模块。
 
-负责统一配置管理、数据处理、SwitchViT 和 SwitchTransformer 模型构建、客户端本地训练、服务端协调、
+负责统一配置管理、数据处理、SwitchViT 和 SwitchSmall8 模型构建、客户端本地训练、服务端协调、
 训练循环、日志记录、结果落盘，以及 CRAFT 投影求解器等公共聚合原语。
 具体专家聚合策略放在同目录下的算法文件里，通过 ``base.main(...)`` 注入。
 """
@@ -181,13 +181,11 @@ def load_cfg(arg, algorithm_name=None):
                       semantic_decay=0.95, semantic_ridge=0.001, semantic_warmup=10,
                       semantic_strength=1.0, semantic_max_ratio=0.5)
     if text:
-        arch = overrides.get("text_arch", "small8")
-        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch=arch)
-        if arch == "small8":
-            preset.update(num_experts=8, top_k=1, dropout=0.1, attention_dropout=0.1,
-                          aux_loss_coef=0.01)
-        elif arch != "legacy":
-            raise ValueError("text_arch must be small8 or legacy")
+        if overrides.get("text_arch", "small8") != "small8":
+            raise ValueError("Only text_arch=small8 is supported")
+        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch="small8",
+                      num_experts=8, top_k=1, dropout=0.1, attention_dropout=0.1,
+                      aux_loss_coef=0.01)
     elif "text_arch" in overrides:
         raise ValueError("text_arch only applies to text datasets")
     if not paired:
@@ -198,14 +196,13 @@ def load_cfg(arg, algorithm_name=None):
         raise ValueError("Nonzero aux_loss_coef requires --text_arch small8")
     cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, overrides)
     if text:
-        if cfg.text_arch == "small8":
-            if cfg.top_k != 1 or cfg.num_experts != 8 or cfg.num_heads < 1 or cfg.dim % cfg.num_heads:
-                raise ValueError("small8 requires 8 experts, Top-1 and dim divisible by num_heads")
-            sparse = set(cfg.moe_layers)
-            if not sparse or len(sparse) != len(cfg.moe_layers) or not sparse.issubset(range(cfg.depth)):
-                raise ValueError("small8 requires valid sparse layer indices")
-            if cfg.aux_loss_coef < 0 or cfg.token_dropping or cfg.capacity_factor:
-                raise ValueError("small8 requires nonnegative aux_loss_coef and unlimited capacity")
+        if cfg.top_k != 1 or cfg.num_experts != 8 or cfg.num_heads < 1 or cfg.dim % cfg.num_heads:
+            raise ValueError("small8 requires 8 experts, Top-1 and dim divisible by num_heads")
+        sparse = set(cfg.moe_layers)
+        if not sparse or len(sparse) != len(cfg.moe_layers) or not sparse.issubset(range(cfg.depth)):
+            raise ValueError("small8 requires valid sparse layer indices")
+        if cfg.aux_loss_coef < 0 or cfg.token_dropping or cfg.capacity_factor:
+            raise ValueError("small8 requires nonnegative aux_loss_coef and unlimited capacity")
         cfg.embedding_dim = cfg.get("embedding_dim", cfg.dim)
         if type(cfg.embedding_dim) is not int or cfg.embedding_dim <= 0:
             raise ValueError("embedding_dim must be a positive integer")
@@ -437,7 +434,7 @@ def args_parser():
     args.add_argument("--partition", type=str, help="data partition: iid or dir (dirichlet)")
     args.add_argument("--dir_alpha", type=float, help="Dirichlet alpha for non-iid splits")
     args.add_argument("--balance", type=str2bool, help="balance dataset separation")
-    args.add_argument("--text_arch", choices=["small8", "legacy"], help="Text encoder (default small8)")
+    args.add_argument("--text_arch", choices=["small8"], help="Text encoder (small8)")
     args.add_argument("--aux_loss_coef", type=float, help="Switch-Small-8 balance coefficient")
     args.add_argument("--embedding_dim", type=int, help="Text embedding width (defaults to dim)")
     args.add_argument("--dim", type=int, help="Switch ViT hidden width (default 128, previously 256)")
@@ -1540,48 +1537,6 @@ def backward_local(task, balance, layers):
                 layer.skip_route_gradient = False
 
 
-class SwitchTransformer(nn.Module):
-    """Randomly initialized text encoder using the same expert groups as SwitchViT."""
-
-    def __init__(self, cfg):
-        super().__init__()
-        dim = cfg.dim
-        width = getattr(cfg, "embedding_dim", dim)
-        self.embedding = nn.Embedding(cfg.vocab_size, width, padding_idx=0)
-        self.embedding_proj = nn.Linear(width, dim, bias=False) if width != dim else nn.Identity()
-        self.pos_embed = nn.Parameter(torch.zeros(1, cfg.max_length, dim))
-        self.blocks = nn.ModuleList([
-            Block(dim, cfg.num_heads, int(dim * cfg.mlp_ratio), i in cfg.moe_layers,
-                  cfg.num_experts, cfg.top_k) for i in range(cfg.depth)
-        ])
-        self.norm = nn.LayerNorm(dim)
-        self.multiple_choice = getattr(cfg, "dataset", None) == "obqa"
-        self.head = nn.Linear(dim, 1 if self.multiple_choice else cfg.num_classes)
-        self.apply(_init_module)
-        if width != dim:
-            # Preserve token scale relative to the additive positional embedding.
-            nn.init.normal_(self.embedding_proj.weight, std=width ** -0.5)
-        nn.init.trunc_normal_(self.embedding.weight, std=0.02)
-        with torch.no_grad():
-            self.embedding.weight[0].zero_()
-        nn.init.trunc_normal_(self.pos_embed, std=0.02)
-
-    def forward(self, ids):
-        if self.multiple_choice:
-            if ids.ndim != 3 or ids.size(1) != 4:
-                raise ValueError("Expected OpenBookQA inputs of shape [questions, 4, tokens]")
-            ids = ids.flatten(0, 1)
-        padding_mask = ids.eq(0)
-        x = self.embedding_proj(self.embedding(ids)) + self.pos_embed[:, :ids.size(1)]
-        for block in self.blocks:
-            x = block(x, padding_mask)
-        logits = self.head(self.norm(x[:, 0]))
-        return logits.reshape(-1, 4) if self.multiple_choice else logits
-
-    def moe_layers(self):
-        return [m for m in self.modules() if isinstance(m, MoEFFN)]
-
-
 def _init_module(module: nn.Module) -> None:
     """Apply the specified initialisation, skipping nn.MultiheadAttention."""
     if isinstance(module, nn.MultiheadAttention):
@@ -1611,7 +1566,9 @@ def init_model(cfg, requires_grad=True):
     if model_name in {"switch_vit", "switchvit"}:
         model = build_switch_vit(cfg)
     elif model_name == "switch_transformer":
-        model = SwitchSmall8(cfg) if getattr(cfg, "text_arch", "legacy") == "small8" else SwitchTransformer(cfg)
+        if getattr(cfg, "text_arch", "small8") != "small8":
+            raise ValueError("Only text_arch=small8 is supported")
+        model = SwitchSmall8(cfg)
     else:
         raise ValueError(f"Invalid model: {cfg.model}")
 

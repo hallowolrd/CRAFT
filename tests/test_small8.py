@@ -92,7 +92,18 @@ def test_client_rounds(alg, builder, tmp_path):
         assert any(row["cached"] for row in agg.rows)
 
 
-def test_legacy(tmp_path):
-    cfg = config(text_arch="legacy", output_dir=str(tmp_path))
-    assert (cfg.num_experts, cfg.top_k, cfg.aux_loss_coef) == (4, 2, 0.)
-    assert isinstance(base.init_model(cfg), base.SwitchTransformer)
+def test_removed_encoder_rejected(monkeypatch):
+    with pytest.raises(ValueError, match="text_arch"):
+        config(text_arch="legacy")
+    monkeypatch.setattr(sys, "argv", ["entry", "--dataset", "sst2", "--text_arch", "legacy"])
+    with pytest.raises(SystemExit):
+        base.args_parser()
+
+
+def test_explicit_small8_matches_default():
+    torch.manual_seed(77)
+    default = base.SwitchSmall8(config())
+    torch.manual_seed(77)
+    explicit = base.SwitchSmall8(config(text_arch="small8"))
+    for name, value in default.state_dict().items():
+        assert torch.equal(value, explicit.state_dict()[name])

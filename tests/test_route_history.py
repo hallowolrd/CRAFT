@@ -28,11 +28,15 @@ def test_route_aggregation(text, tmp_path):
                           vocab_size=20, max_length=8, input_size=8, device="cpu",
                           seed=77, m=4, sample_weights=[.25]*4, E=1, bs=2,
                           lr=.005, lr_decay=.999, history_window=1, shared_server_lr=1.)
-    model = base.SwitchTransformer(cfg) if text else base.SwitchViT(cfg)
+    if text:
+        cfg.num_experts, cfg.top_k, cfg.embedding_dim = 8, 1, cfg.dim
+        cfg.dropout, cfg.attention_dropout, cfg.aux_loss_coef = .1, .1, .01
+    model = base.SwitchSmall8(cfg) if text else base.SwitchViT(cfg)
+    groups = 48 if text else 24
     model.loss = torch.nn.CrossEntropyLoss()
     server = SimpleNamespace(model=model, state=model.state_dict(), cfg=cfg)
     agg = ExpertManifold(cfg, model)
-    assert len(agg.expert_group_ids) == 24
+    assert len(agg.expert_group_ids) == groups
     cfg.dir_res = str(tmp_path)
     cfg.log_expert_dispatch = False
     data = torch.randint(1, 20, (8, 8)) if text else torch.randn(8, 3, 8, 8)
@@ -43,7 +47,7 @@ def test_route_aggregation(text, tmp_path):
         avg = sum(uploads["models"][i]["head.weight"] for i in ids) / 2
         agg.aggregate(server, uploads)
         torch.testing.assert_close(model.head.weight, avg)
-        assert len(agg.rows) == 24 and all(r["mode"] == "E7" for r in agg.rows)
+        assert len(agg.rows) == groups and all(r["mode"] == "E7" for r in agg.rows)
         assert all(torch.isfinite(p).all() for p in model.parameters())
         stats = uploads["expert_route_mass"]
         assert sum(stats[ids[0]][5]) > 0

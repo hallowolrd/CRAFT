@@ -2,7 +2,7 @@
 
 在 `acg` 分支运行图像和文本分类联邦实验。主方法是 HERA（E7）。所有训练命令均在仓库根目录执行，无需额外的 YAML 配置文件。
 
-Switch ViT 和 Switch Transformer 的默认隐藏维度为 128，FFN 隐藏维度为 512。复现原有实验时，指定 `--dim 256`，并用不同的 `--run_name` 区分结果，例如 `E7_d256`。同一组算法对比请保持维度一致，运行后可在 `config_used.yaml` 中核对 `dim`。
+Switch ViT 和 Switch-Small-8 的默认隐藏维度为 128，FFN 隐藏维度为 512。复现原有实验时，指定 `--dim 256`，并用不同的 `--run_name` 区分结果，例如 `E7_d256`。同一组算法对比请保持维度一致，运行后可在 `config_used.yaml` 中核对 `dim`。
 
 ## 1. 准备环境
 
@@ -76,7 +76,7 @@ python -u algorithms/expert_manifold.py --dataset sst2 --text_arch small8 --m 20
 
 ### Switch-Small-8 文本编码器
 
-六个文本任务默认使用 `--text_arch small8`，建议使用 PyTorch 2.6 或更高版本。这里采用参考 Switch-Base-8 的轻量分类编码器，随机初始化，无 Decoder。图像模型保持原配置。复现旧文本模型时在原命令中加 `--text_arch legacy`，使用原来的四专家 Top-2、绝对位置编码和 CLS 分类。旧 YAML 如指定了四专家或 Top-2，也请显式选择 legacy。
+六个文本任务统一使用 Switch-Small-8，原命令中的 `--text_arch small8` 可保留或省略。建议使用 PyTorch 2.6 或更高版本。该轻量分类编码器参考 Switch-Base-8，随机初始化，无 Decoder。旧版文本实验可在提交 [57ace77](https://github.com/hallowolrd/CRAFT/tree/57ace7707578d88769ff14f0cb92dcb36463d24d) 上复现。
 
 - 6 层、隐藏维度 128、4 个注意力头、FFN 维度 512。第 2、4、6 层各有 8 个专家。采用 RMSNorm、共享双向相对位置偏置（32 桶）、缩放点积注意力、无偏置 ReLU FFN、Dropout 0.1。
 - 每个有效 token 在每个稀疏层分派一次，保留 FP32 Router 的原始 Top-1 softmax 概率，无容量限制。每层负载均衡损失为 8 乘以专家分派比例与平均概率的内积。
@@ -109,7 +109,7 @@ python -u algorithms/expert_fedavg.py --dataset sst2 --text_arch small8 --server
 直接运行 `python -u algorithms/expert_manifold.py` 即使用原 E7 默认配置。无需指定变体。算法标识沿用 `expert_e7`，默认结果保存在 `outputs/expert_e7/`，重名自动追加版本号。
 
 - 客户端在反向传播时累计每个专家的任务梯度强度，即选中的原始门控概率乘以 MoE 组合输出处的任务梯度 L2 范数，再乘实际批大小以抵消交叉熵的批均值缩放。配置中可核对 `effective_expert_rho_mode=gradient_route_mass`。
-- 每个专家的 FC1 和 FC2 分开聚合，Switch-Small-8 共 48 组，默认图像模型和旧文本模型共 24 组。当前对齐只在非零更新之间归一化任务梯度强度，总量为零时均匀分配。共享参数继续按样本量加权。
+- 每个专家的 FC1 和 FC2 分开聚合，Switch-Small-8 共 48 组，默认图像模型共 24 组。当前对齐只在非零更新之间归一化任务梯度强度，总量为零时均匀分配。共享参数继续按样本量加权。
 - 仅使用本轮未参与且窗口内有有效方向的客户端。历史权重取记录该方向时的任务梯度强度，按轮龄衰减后归一化。本轮参与但 FC 更新为零的客户端仍排除在历史修正之外。
 - 服务器保持当前投影与初始更新范数，沿各 FC 的球面回溯以降低历史冲突。有效更新不足两个或没有可用历史时跳过旋转。
 

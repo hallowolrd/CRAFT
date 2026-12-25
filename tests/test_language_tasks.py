@@ -64,7 +64,7 @@ def test_obqa_question_batch_and_shared_scorer(tmp_path, tokenizer):
     cfg = base.load_cfg(Namespace(dataset="obqa", partition="dir", dim=8),
                         algorithm_name="expert_e7")
     assert cfg.partition == "dir"
-    model = base.SwitchTransformer(cfg).eval()
+    model = base.SwitchSmall8(cfg).eval()
     logits = model(x)
     assert logits.shape == (2, 4)
     order = [3, 1, 0, 2]
