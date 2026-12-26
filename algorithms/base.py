@@ -66,8 +66,8 @@ DEFAULT_CONFIG = {
     "depth": 6,
     "num_heads": 4,
     "mlp_ratio": 4.0,
-    "num_experts": 4,
-    "top_k": 2,
+    "num_experts": 8,
+    "top_k": 1,
     "moe_layers": [1, 3, 5],  # 0-based，对应第 2/4/6 个 block
     "capacity_factor": 0.0,
     "token_dropping": False,
@@ -1429,7 +1429,7 @@ class Block(nn.Module):
 
 
 class SwitchViT(nn.Module):
-    """CIFAR Switch Transformer (ViT backbone with top-2 MoE blocks)."""
+    """CIFAR Switch Transformer (ViT backbone with configurable top-k MoE blocks)."""
 
     def __init__(self, cfg) -> None:
         super().__init__()
@@ -1444,8 +1444,8 @@ class SwitchViT(nn.Module):
         if dim <= 0 or num_heads <= 0 or dim % num_heads:
             raise ValueError("dim and num_heads must be positive, with dim divisible by num_heads")
         mlp_ratio = float(getattr(cfg, "mlp_ratio", 4.0))
-        num_experts = int(getattr(cfg, "num_experts", 4))
-        top_k = int(getattr(cfg, "top_k", 2))
+        num_experts = int(getattr(cfg, "num_experts", DEFAULT_CONFIG["num_experts"]))
+        top_k = int(getattr(cfg, "top_k", DEFAULT_CONFIG["top_k"]))
         num_classes = int(cfg.num_classes)
         # Blocks 2, 4, 6 (1-indexed) are MoE layers: indices 1, 3, 5.
         moe_layers = tuple(int(i) for i in getattr(cfg, "moe_layers", (1, 3, 5)))

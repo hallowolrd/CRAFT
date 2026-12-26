@@ -38,8 +38,10 @@ def test_local_round(tmp_path, dataset):
     masses = list(uploads["class_mass"][0].values())
     assert all(m[:, 1:].sum() == 0 for m in masses)
     if server.algorithm.cls_pool:
-        assert masses[-1].sum().item() == pytest.approx(1.)
-        assert masses[0].sum().item() == pytest.approx(65)
+        # Top-1 retains the raw gate and only CLS contributes in the last block.
+        assert (masses[-1] > 0).sum() == 1
+        assert 0 < masses[-1].sum().item() <= 1
+        assert 65 / cfg.num_experts <= masses[0].sum().item() <= 65
     else:
         assert 0 < masses[-1].sum() <= (8 if dataset == "obqa" else 2)
     mean = {k: (v + uploads["models"][1][k]) / 2 for k, v in uploads["models"][0].items()}
@@ -50,6 +52,7 @@ def test_local_round(tmp_path, dataset):
 
 def test_correction_and_next_broadcast(tmp_path):
     server = setup_server(tmp_path, "cifar10")
+    cfg = server.cfg
     alg = server.algorithm
     group = next(iter(alg.groups))
     name, i = group
@@ -65,7 +68,7 @@ def test_correction_and_next_broadcast(tmp_path):
             models[j] = {k: v.clone() for k, v in server.state.items()}
             models[j][key].add_(.01 * (1 + 2 * j))
             models[j][shared].add_(.01 * (1 + 2 * j))
-            mass[j] = {n: torch.zeros(4, 10) for n, _ in alg.groups}
+            mass[j] = {n: torch.zeros(cfg.num_experts, 10) for n, _ in alg.groups}
             mass[j][name][i, j if t < 10 else 1] = 1
         anchor = server.state[key].clone()
         shared_anchor = server.state[shared].clone()

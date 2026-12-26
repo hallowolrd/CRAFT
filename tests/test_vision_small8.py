@@ -18,7 +18,13 @@ import expert_semantic_bias
 @pytest.mark.parametrize("dataset", ["cifar10", "cifar100", "cinic10"])
 def test_image_selection(monkeypatch, dataset):
     old = base.load_cfg(Namespace(dataset=dataset), "expert_e7")
-    assert (old.model, old.num_experts, old.top_k, old.aux_loss_coef) == ("switch_vit", 4, 2, 0)
+    assert (old.model, old.num_experts, old.top_k, old.aux_loss_coef) == ("switch_vit", 8, 1, 0)
+    original = base.SwitchViT(old).eval()
+    with torch.no_grad():
+        original(torch.randn(1, 3, 32, 32))
+    assert len(original.moe_layers()) == 3
+    assert all(len(layer.experts) == 8 and layer.last_dispatch_count == 65
+               for layer in original.moe_layers())
     monkeypatch.setattr(sys, "argv", ["entry", "--model", "switch_vit_small8", "--dataset", dataset])
     cfg = base.load_cfg(base.args_parser("expert_e7"), "expert_e7")
     assert (cfg.dim, cfg.num_experts, cfg.top_k, cfg.aux_loss_coef) == (128, 8, 1, .01)
