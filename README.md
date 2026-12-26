@@ -87,17 +87,9 @@ python -u algorithms/expert_manifold.py --dataset sst2 --text_arch small8 --m 20
 
 此例第 0、250、500 轮学习率依次为 0.005、0.00275、0.0005。可在 `results.csv` 最后一列 `lr` 及 `summary.json` 的逐轮记录中核对。
 
-### SwitchViT-Small-8 可选图像模型
+### SwitchViT 图像模型
 
-CIFAR-10、CIFAR-100、CINIC-10 默认使用 `switch_vit`（每层 8 个专家，Top-1，CLS 分类）。复现旧版路由时，在 YAML 中设置 `num_experts: 4` 和 `top_k: 2`。五种算法均可通过 `--model switch_vit_small8` 或 YAML 的 `model: switch_vit_small8` 选择新模型。请使用独立的运行名和新模型权重。
-
-```bash
-python -u algorithms/expert_manifold.py --dataset cifar10 --model switch_vit_small8 --dim 128 --server_lr 0.1 --shared_server_lr 1.0 --run_name E7_cifar10_vit_small8_s77
-```
-
-- 用步长为 4 的 4×4 卷积把 32×32 图像映射为 64 个图像块，按行展开，使用与文本编码器相同的一维相对位置偏置。所有块经最终 RMSNorm 后平均池化分类，无 CLS。
-- 默认 6 层、隐藏维度 128、4 头、FFN 维度 512。第 2、4、6 层各有 8 个专家，每块仅路由到一个专家，保留原始门控概率。使用无偏置 ReLU FFN、Dropout 0.1 和负载均衡损失系数 0.01。E7 仅使用任务梯度统计路由权重。
-- CIFAR-10 模型共 3,944,586 个参数，其中 3,145,728 个为专家参数。E7 分别聚合 24 个专家的 FC1 与 FC2，共 48 组。
+CIFAR-10、CIFAR-100、CINIC-10 均使用 `switch_vit`。默认隐藏维度 128，第 2、4、6 层各有 8 个专家，每个 token 采用 Top-1 路由。64 个图像块和 1 个 CLS token 使用可学习绝对位置编码，最终用 CLS 分类。复现旧版路由时，在 YAML 中设置 `num_experts: 4` 和 `top_k: 2`。
 
 ### Switch-Small-8 文本编码器
 
@@ -134,7 +126,7 @@ python -u algorithms/expert_fedavg.py --dataset sst2 --text_arch small8 --server
 直接运行 `python -u algorithms/expert_manifold.py` 即使用原 E7 默认配置。无需指定变体。算法标识沿用 `expert_e7`，默认结果保存在 `outputs/expert_e7/`，重名自动追加版本号。
 
 - 客户端在反向传播时累计每个专家的任务梯度强度，即选中的原始门控概率乘以 MoE 组合输出处的任务梯度 L2 范数，再乘实际批大小以抵消交叉熵的批均值缩放。配置中可核对 `effective_expert_rho_mode=gradient_route_mass`。
-- 每个专家的 FC1 和 FC2 分开聚合，三个模型按默认配置均为 48 组。当前对齐只在非零更新之间归一化任务梯度强度，总量为零时均匀分配。共享参数继续按样本量加权。
+- 每个专家的 FC1 和 FC2 分开聚合，两个模型按默认配置均为 48 组。当前对齐只在非零更新之间归一化任务梯度强度，总量为零时均匀分配。共享参数继续按样本量加权。
 - 仅使用本轮未参与且窗口内有有效方向的客户端。历史权重取记录该方向时的任务梯度强度，按轮龄衰减后归一化。本轮参与但 FC 更新为零的客户端仍排除在历史修正之外。
 - 服务器保持当前投影与初始更新范数，沿各 FC 的球面回溯以降低历史冲突。有效更新不足两个或没有可用历史时跳过旋转。
 
@@ -174,7 +166,7 @@ python -u algorithms/expert_semantic_bias.py --dataset cifar10 --dim 128 --T 500
 
 可替换为上表任一数据集。该基线沿用本仓库的模型、数据划分、本地优化器和辅助损失设置。按照 [FedACG 源分支](https://github.com/linwen81825-coder/FedACG/tree/93ef5a8882bcea19de4779cecd2aeaa21c4a057a) 的等权模式，所有参数使用动量前瞻（0.85）和相对前瞻模型的平方距离正则（0.001）。共享参数和专家参数均按参与客户端等权平均，步长固定为 1.0。该实验比较完整训练方法，无法单独归因于专家修正。
 
-每个专家合并全部参数独立回归。默认 Top-1 统计使用原始门控权重，切换到 Top-2 时使用选中门控归一化权重，最后一个 CLS 池化块只统计首 token。SwitchViT-Small-8 按原始 Top-1 门控统计全部图像块，文本 Small8 按实际 Top-1 门控统计所有非填充 token，OBQA 的四个选项沿用所属问题的答案标签。零路由客户端保留在等权分母中，跳过该专家的回归观测。
+每个专家合并全部参数独立回归。默认 Top-1 统计使用原始门控权重，切换到 Top-2 时使用选中门控归一化权重，最后一个 CLS 池化块只统计首 token。文本 Small8 按实际 Top-1 门控统计所有非填充 token，OBQA 的四个选项沿用所属问题的答案标签。零路由客户端保留在等权分母中，跳过该专家的回归观测。
 
 累积 10 个有类别分布差异的历史轮次后，用此前的统计量计算修正，再纳入当前轮。衰减为 0.95，岭系数为 0.001，强度为 1.0，修正范数上限为原始专家平均更新范数的 50%。参数与动量使用相同的修正。类别直方图由客户端额外上传，历史回归统计保存在服务器 CPU 内存中。
 
