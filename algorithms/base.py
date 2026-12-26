@@ -1,6 +1,6 @@
 """CRAFT federated learning 公共基础模块。
 
-负责统一配置管理、数据处理、SwitchViT 和 SwitchSmall8 模型构建、客户端本地训练、服务端协调、
+负责统一配置管理、数据处理、图像和文本模型构建、客户端本地训练、服务端协调、
 训练循环、日志记录、结果落盘，以及 CRAFT 投影求解器等公共聚合原语。
 具体专家聚合策略放在同目录下的算法文件里，通过 ``base.main(...)`` 注入。
 """
@@ -181,6 +181,9 @@ def load_cfg(arg, algorithm_name: str):
     small = name in ("sst2", "sst5")
     paired = name in ("obqa", "wic", "boolq")
     model = "switch_transformer" if text else "switch_vit"
+    vision_small8 = not text and str(overrides.get("model", "")).lower() == "switch_vit_small8"
+    if vision_small8:
+        model = "switch_vit_small8"
     optimizer = str(overrides.get("optimizer", "sgd")).lower()
     if optimizer not in ("adamw", "sgd"):
         raise ValueError("optimizer must be adamw or sgd")
@@ -192,17 +195,18 @@ def load_cfg(arg, algorithm_name: str):
     if text:
         if overrides.get("text_arch", "small8") != "small8":
             raise ValueError("Only text_arch=small8 is supported")
-        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch="small8",
-                      num_experts=8, top_k=1, dropout=0.1, attention_dropout=0.1,
-                      aux_loss_coef=0.01)
+        preset.update(max_length=TEXT_LENGTHS[name], vocab_size=30522, text_arch="small8")
     elif "text_arch" in overrides:
         raise ValueError("text_arch only applies to text datasets")
     if name in ("obqa", "boolq"):
         preset.update(server_eval_bs=64)
-    if overrides.get("aux_loss_coef", 0) and preset.get("text_arch") != "small8":
-        raise ValueError("Nonzero aux_loss_coef requires --text_arch small8")
+    if text or vision_small8:
+        preset.update(num_experts=8, top_k=1, dropout=0.1, attention_dropout=0.1,
+                      aux_loss_coef=0.01)
+    elif overrides.get("aux_loss_coef", 0):
+        raise ValueError("Nonzero aux_loss_coef requires a Small-8 model")
     cfg = OmegaConf.merge(DEFAULT_CONFIG, preset, algorithm_defaults(algorithm_name), overrides)
-    if text:
+    if text or vision_small8:
         if cfg.top_k != 1 or cfg.num_experts != 8 or cfg.num_heads < 1 or cfg.dim % cfg.num_heads:
             raise ValueError("small8 requires 8 experts, Top-1 and dim divisible by num_heads")
         sparse = set(cfg.moe_layers)
@@ -210,6 +214,7 @@ def load_cfg(arg, algorithm_name: str):
             raise ValueError("small8 requires valid sparse layer indices")
         if cfg.aux_loss_coef < 0 or cfg.token_dropping or cfg.capacity_factor:
             raise ValueError("small8 requires nonnegative aux_loss_coef and unlimited capacity")
+    if text:
         cfg.embedding_dim = cfg.get("embedding_dim", cfg.dim)
         if type(cfg.embedding_dim) is not int or cfg.embedding_dim <= 0:
             raise ValueError("embedding_dim must be a positive integer")
@@ -433,7 +438,7 @@ def args_parser(algorithm_name=None):
     args.add_argument("--aux_loss_coef", type=float, help="Switch-Small-8 balance coefficient")
     args.add_argument("--embedding_dim", type=int, help="Text embedding width (defaults to dim)")
     args.add_argument("--dim", type=int, help="Switch ViT hidden width (default 128, previously 256)")
-    args.add_argument("--model", type=str, help="name of the model")
+    args.add_argument("--model", type=str, help="switch_vit, switch_vit_small8 or switch_transformer")
     args.add_argument("--tag", type=str, help="tag for saving")
     args.add_argument("--debug", type=str2bool, help="debug mode")
     args.add_argument(
@@ -1541,29 +1546,29 @@ class SwitchEncoderBlock(nn.Module):
         x = x + self.dropout(self.proj(y.transpose(1, 2).reshape(b, n, d)))
         y = self.ffn_norm(x)
         if isinstance(self.ffn, MoEFFN):
-            packed = self.ffn(y[valid].unsqueeze(0), aux=aux)
-            y = torch.zeros_like(y)
-            y[valid] = packed.squeeze(0)
+            if valid is None:
+                # Keep the image batch axis for per-example routing statistics.
+                y = self.ffn(y, aux=aux)
+            else:
+                packed = self.ffn(y[valid].unsqueeze(0), aux=aux)
+                y = torch.zeros_like(y)
+                y[valid] = packed.squeeze(0)
         else:
             y = self.ffn(y)
         return x + self.dropout(y)
 
 
-class SwitchSmall8(nn.Module):
-    """Randomly initialized encoder for classification and shared choice scoring."""
+class _Small8Encoder(nn.Module):
+    """Shared Switch blocks and initialization after modality-specific embedding."""
 
-    def __init__(self, cfg):
-        super().__init__()
-        dim, width = cfg.dim, cfg.embedding_dim
-        self.multiple_choice = cfg.dataset == "obqa"
-        self.embedding = nn.Embedding(cfg.vocab_size, width, padding_idx=0)
-        self.embedding_proj = nn.Linear(width, dim, bias=False) if width != dim else nn.Identity()
+    def _init_encoder(self, cfg, outputs):
+        dim = cfg.dim
         self.relative_bias = nn.Embedding(32, cfg.num_heads)
         self.dropout = nn.Dropout(cfg.dropout)
         self.blocks = nn.ModuleList(SwitchEncoderBlock(cfg, i in cfg.moe_layers)
                                     for i in range(cfg.depth))
         self.norm = nn.RMSNorm(dim, eps=1e-6)
-        self.head = nn.Linear(dim, 1 if self.multiple_choice else cfg.num_classes)
+        self.head = nn.Linear(dim, outputs)
         nn.init.normal_(self.relative_bias.weight, std=dim ** -0.5)
         for layer in self.modules():
             if isinstance(layer, nn.Linear):
@@ -1573,6 +1578,39 @@ class SwitchSmall8(nn.Module):
 
     def moe_layers(self):
         return [m for m in self.modules() if isinstance(m, MoEFFN)]
+
+
+class SwitchViTSmall8(_Small8Encoder):
+    """Encode patches in raster order with the same relative bias as text."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        if cfg.patch_size <= 0 or cfg.input_size % cfg.patch_size:
+            raise ValueError("input_size must be divisible by a positive patch_size")
+        self.patch_embed = nn.Conv2d(cfg.in_chans, cfg.dim, cfg.patch_size, stride=cfg.patch_size)
+        self._init_encoder(cfg, cfg.num_classes)
+
+    def forward(self, images, *, return_aux=False):
+        x = self.dropout(self.patch_embed(images).flatten(2).transpose(1, 2))
+        buckets = relative_buckets(x.size(1), x.device)
+        bias = self.relative_bias(buckets).permute(2, 0, 1).unsqueeze(0)
+        aux = [] if return_aux else None
+        for block in self.blocks:
+            x = block(x, bias, None, aux)
+        logits = self.head(self.dropout(self.norm(x).mean(dim=1)))
+        return (logits, torch.stack(aux)) if return_aux else logits
+
+
+class SwitchSmall8(_Small8Encoder):
+    """Randomly initialized encoder for classification and shared choice scoring."""
+
+    def __init__(self, cfg):
+        super().__init__()
+        dim, width = cfg.dim, cfg.embedding_dim
+        self.multiple_choice = cfg.dataset == "obqa"
+        self.embedding = nn.Embedding(cfg.vocab_size, width, padding_idx=0)
+        self.embedding_proj = nn.Linear(width, dim, bias=False) if width != dim else nn.Identity()
+        self._init_encoder(cfg, 1 if self.multiple_choice else cfg.num_classes)
 
     def forward(self, ids, *, return_aux=False):
         if self.multiple_choice:
@@ -1639,6 +1677,8 @@ def init_model(cfg, requires_grad=True):
     model_name = str(cfg.model).lower()
     if model_name in {"switch_vit", "switchvit"}:
         model = build_switch_vit(cfg)
+    elif model_name == "switch_vit_small8":
+        model = SwitchViTSmall8(cfg)
     elif model_name == "switch_transformer":
         if getattr(cfg, "text_arch", "small8") != "small8":
             raise ValueError("Only text_arch=small8 is supported")
@@ -1805,7 +1845,7 @@ class Clients:
             train_loss_sum = torch.zeros((), device=self.device)
             train_correct = torch.zeros((), device=self.device, dtype=torch.long)
             train_seen = 0
-            use_aux = isinstance(model_i, SwitchSmall8) and self.cfg.aux_loss_coef > 0
+            use_aux = isinstance(model_i, _Small8Encoder) and self.cfg.aux_loss_coef > 0
             layers = model_i.moe_layers() if use_aux else ()
             if use_aux:
                 aux_sum = torch.zeros(len(layers), device=self.device)

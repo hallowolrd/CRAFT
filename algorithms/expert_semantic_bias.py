@@ -145,8 +145,8 @@ class ExpertSemanticBias(base.Aggregator):
         self.momentum = {k: torch.zeros_like(p) for k, p in model.named_parameters()}
         self.groups = {}
         self.regression = {}
-        self.text = not isinstance(model, base.SwitchViT)
-        self.cls_pool = not isinstance(model, base.SwitchSmall8)
+        self.text = isinstance(model, base.SwitchSmall8)
+        self.cls_pool = isinstance(model, base.SwitchViT)
         self.multiple_choice = getattr(model, "multiple_choice", False)
         for name, layer in model.named_modules():
             if isinstance(layer, base.MoEFFN):

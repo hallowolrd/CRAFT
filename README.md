@@ -87,6 +87,18 @@ python -u algorithms/expert_manifold.py --dataset sst2 --text_arch small8 --m 20
 
 此例第 0、250、500 轮学习率依次为 0.005、0.00275、0.0005。可在 `results.csv` 最后一列 `lr` 及 `summary.json` 的逐轮记录中核对。
 
+### SwitchViT-Small-8 可选图像模型
+
+CIFAR-10、CIFAR-100、CINIC-10 默认仍使用 `switch_vit`（每层 4 个专家，Top-2，CLS 分类）。五种算法均可通过 `--model switch_vit_small8` 或 YAML 的 `model: switch_vit_small8` 选择新模型。请使用独立的运行名和新模型权重。
+
+```bash
+python -u algorithms/expert_manifold.py --dataset cifar10 --model switch_vit_small8 --dim 128 --server_lr 0.1 --shared_server_lr 1.0 --run_name E7_cifar10_vit_small8_s77
+```
+
+- 用步长为 4 的 4×4 卷积把 32×32 图像映射为 64 个图像块，按行展开，使用与文本编码器相同的一维相对位置偏置。所有块经最终 RMSNorm 后平均池化分类，无 CLS。
+- 默认 6 层、隐藏维度 128、4 头、FFN 维度 512。第 2、4、6 层各有 8 个专家，每块仅路由到一个专家，保留原始门控概率。使用无偏置 ReLU FFN、Dropout 0.1 和负载均衡损失系数 0.01。E7 仅使用任务梯度统计路由权重。
+- CIFAR-10 模型共 3,944,586 个参数，其中 3,145,728 个为专家参数。E7 分别聚合 24 个专家的 FC1 与 FC2，共 48 组。
+
 ### Switch-Small-8 文本编码器
 
 文本任务统一使用 Switch-Small-8，原命令中的 `--text_arch small8` 可保留或省略。建议使用 PyTorch 2.6 或更高版本。该轻量分类编码器参考 Switch-Base-8，随机初始化，无 Decoder。旧版文本实验可在提交 [57ace77](https://github.com/hallowolrd/CRAFT/tree/57ace7707578d88769ff14f0cb92dcb36463d24d) 上复现。
@@ -162,7 +174,7 @@ python -u algorithms/expert_semantic_bias.py --dataset cifar10 --dim 128 --T 500
 
 可替换为上表任一数据集。该基线沿用本仓库的模型、数据划分、本地优化器和辅助损失设置。按照 [FedACG 源分支](https://github.com/linwen81825-coder/FedACG/tree/93ef5a8882bcea19de4779cecd2aeaa21c4a057a) 的等权模式，所有参数使用动量前瞻（0.85）和相对前瞻模型的平方距离正则（0.001）。共享参数和专家参数均按参与客户端等权平均，步长固定为 1.0。该实验比较完整训练方法，无法单独归因于专家修正。
 
-每个专家合并全部参数独立回归。Top-2 统计使用选中门控归一化权重，最后一个 CLS 池化块只统计首 token。Small8 按实际 Top-1 门控统计所有非填充 token，OBQA 的四个选项沿用所属问题的答案标签。零路由客户端保留在等权分母中，跳过该专家的回归观测。
+每个专家合并全部参数独立回归。Top-2 统计使用选中门控归一化权重，最后一个 CLS 池化块只统计首 token。SwitchViT-Small-8 按原始 Top-1 门控统计全部图像块，文本 Small8 按实际 Top-1 门控统计所有非填充 token，OBQA 的四个选项沿用所属问题的答案标签。零路由客户端保留在等权分母中，跳过该专家的回归观测。
 
 累积 10 个有类别分布差异的历史轮次后，用此前的统计量计算修正，再纳入当前轮。衰减为 0.95，岭系数为 0.001，强度为 1.0，修正范数上限为原始专家平均更新范数的 50%。参数与动量使用相同的修正。类别直方图由客户端额外上传，历史回归统计保存在服务器 CPU 内存中。
 
