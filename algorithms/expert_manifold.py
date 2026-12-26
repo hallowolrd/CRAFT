@@ -14,6 +14,7 @@ from expert_craft import ExpertCRAFT
 
 ALGORITHM_NAME = "expert_e7"
 ALGORITHM_DEFAULTS = {
+    "server_lr": 0.1,
     "history_window": 10,
     "memory_decay": 0.9,
     "max_angle": 0.35,

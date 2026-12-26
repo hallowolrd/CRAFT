@@ -81,7 +81,7 @@ DEFAULT_CONFIG = {
     "balance": 0,
 
     # ---- 服务端聚合 ----
-    "server_lr": 0.1,
+    "server_lr": 1.0,
     "shared_server_lr": 1.0,
     "shared_step_policy": "legacy",  # preserve old FedAvg commands
     "expert_rho_mode": "sample_count",  # sample_count / activation_count / uniform / *_unnorm / sample_activation_count*
@@ -154,6 +154,8 @@ def set_seed(seed):
 
 def algorithm_defaults(algorithm_name):
     """Resolve only the selected entry's preset, including programmatic load_cfg calls."""
+    if algorithm_name in ("expert_craft", "expert_joint_craft"):
+        return {"server_lr": 0.1}
     if algorithm_name == "expert_e7":
         from expert_manifold import ALGORITHM_DEFAULTS
     elif algorithm_name == "expert_semantic_bias":
@@ -2916,7 +2918,7 @@ class ExpertAggregator(CRAFTBase):
     def __init__(self, cfg, model: torch.nn.Module):
         """Build the CRAFT layer groups and split them into expert/shared sets."""
         super().__init__(cfg, model)
-        self.expert_step_size = float(getattr(cfg, "server_lr", 0.1))
+        self.expert_step_size = float(getattr(cfg, "server_lr", DEFAULT_CONFIG["server_lr"]))
         self.shared_step_size = shared_step(cfg, self.legacy_single_step)
         # The history is kept per expert group instead of as one flat vector.
         self.round_id = 0
