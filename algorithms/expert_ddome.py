@@ -20,23 +20,53 @@ ALGORITHM_NAME = "expert_ddome"
 
 
 def choose_anchors(cfg, dataset):
-    """Greedy farthest-first selection on existing client label proportions."""
+    """Cover dominant classes, then maximize reliability-weighted diversity."""
     if cfg.m < cfg.num_experts:
         raise ValueError("DDOME needs at least one client per expert index")
     labels = np.asarray(dataset["train"].labels, dtype=np.int64)
     splits = dataset["split_dict"]["train"]
     hist = np.stack([np.bincount(labels[splits[i]], minlength=cfg.num_classes)
                      for i in range(cfg.m)])
-    profiles = hist / hist.sum(1, keepdims=True)
+    # Seeded ordering breaks ties without consuming the training RNG.
     order = np.random.default_rng(cfg.seed).permutation(cfg.m)
-    profiles = profiles[order]
-    distances = np.full(cfg.m, np.inf)
+    hist = hist[order]
+    sizes = hist.sum(axis=1)
+    available = sizes > 0
+    if available.sum() < cfg.num_experts:
+        raise ValueError("DDOME needs one nonempty client per expert")
+    profiles = hist / sizes.clip(min=1)[:, None]
+    reliability = sizes / (sizes + cfg.bs)
+    distances = np.ones(cfg.m)
     selected = []
-    for _ in range(cfg.num_experts):
-        i = int(distances.argmax())
+
+    def select(i):
         selected.append(int(order[i]))
-        distances = np.minimum(distances, np.linalg.norm(profiles - profiles[i], axis=1))
-        distances[i] = -1
+        available[i] = False
+        delta = np.linalg.norm(profiles - profiles[i], axis=1)
+        if len(selected) == 1:
+            distances[:] = delta
+        else:
+            np.minimum(distances, delta, out=distances)
+
+    if cfg.num_classes <= cfg.num_experts:
+        dominant = hist.argmax(axis=1)
+        # Reserve dominant representatives before filling classes with none.
+        for label in np.unique(dominant[available]):
+            candidates = available & (dominant == label)
+            score = profiles[:, label] * reliability
+            select(np.where(candidates, score, -np.inf).argmax())
+        for label in np.setdiff1d(np.arange(cfg.num_classes), dominant[sizes > 0]):
+            candidates = available & (hist[:, label] > 0)
+            if candidates.any():
+                score = profiles[:, label] * reliability
+                select(np.where(candidates, score, -np.inf).argmax())
+
+    # With more classes than experts, start from the most reliable client.
+    while len(selected) < cfg.num_experts:
+        score = reliability * distances
+        if not score[available].any():
+            score = reliability  # remaining profiles duplicate existing anchors
+        select(np.where(available, score, -np.inf).argmax())
     return selected
 
 
@@ -62,7 +92,7 @@ class DDOMEServer(base.Server):
 
 @torch.no_grad()
 def rank_local(model, cfg, dataset):
-    """Accumulate full router probabilities before token-level top-k."""
+    """Pair the best mean router response with a complementary expert."""
     scores = []
     handles = []
 
@@ -74,12 +104,12 @@ def rank_local(model, cfg, dataset):
             # SwitchSmall8 packs valid tokens; count all options per question.
             lengths = inputs.ne(0).flatten(1).sum(1)
             means = torch.segment_reduce(probs.squeeze(0), "mean", lengths=lengths)
-        score.add_(means.sum(0))
+        score.append(means)
 
     model.eval()
     try:
         for layer in model.moe_layers():
-            score = torch.zeros(layer.num_experts, device=cfg.device)
+            score = []
             scores.append(score)
             handles.append(layer.router.register_forward_hook(partial(observe, score=score)))
         for batch in base.init_data_loader(cfg, dataset, shuffle=False):
@@ -89,7 +119,22 @@ def rank_local(model, cfg, dataset):
         for handle in handles:
             handle.remove()
         model.train()
-    return [s.topk(cfg.ddome_candidates).indices for s in scores]
+    choices = []
+    for batches in scores:
+        responses = torch.cat(batches, dim=0)
+        ranking = responses.mean(dim=0).topk(cfg.ddome_candidates).indices
+        if cfg.ddome_candidates >= 2:
+            # Reward improvements on individual examples over the first choice.
+            best = responses.index_select(1, ranking[:1])
+            gain = (responses - best).clamp_min_(0).sum(dim=0)
+            gain.index_fill_(0, ranking[:1], -torch.inf)
+            value, index = gain.max(dim=0)
+            second = torch.where(value > 0, index, ranking[1])
+            # Keep additional candidates distinct if a wider top-k is configured.
+            tail = torch.where(ranking[2:] == second, ranking[1], ranking[2:])
+            ranking = torch.cat((ranking[:1], second.view(1), tail))
+        choices.append(ranking)
+    return choices
 
 
 class DDOMEClients(base.Clients):
