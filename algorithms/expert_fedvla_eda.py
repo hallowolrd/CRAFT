@@ -1,8 +1,8 @@
 """FedVLA-EDA (ICCV 2025, Sec. 3.3, Eqs. 7-9), expert-only adaptation.
 
-Use the existing Switch dispatch counts. The original EDA weights a trunk
-layer; here only its expert tensors use those weights. Sampling, local
-routing, shared FedAvg and both server step sizes stay with the framework.
+Variant C multiplies each client's original EDA layer weight by its local
+dispatch fraction for each expert, then normalizes across clients. Sampling,
+local routing, shared FedAvg and both server step sizes stay unchanged.
 """
 
 import torch
@@ -31,11 +31,22 @@ def layer_weights(counts):
     return scores / total
 
 
+def expert_weights(counts):
+    """Return [client, expert] weights, with zero columns for idle experts."""
+    counts = torch.as_tensor(counts, dtype=torch.float64)
+    eda = layer_weights(counts)
+    # A client with no dispatch has zero share for every expert.
+    fractions = counts / counts.sum(dim=1, keepdim=True).clamp_min(1)
+    scores = eda[:, None] * fractions
+    totals = scores.sum(dim=0, keepdim=True)
+    return scores / totals.masked_fill(totals == 0, 1)
+
+
 class ExpertFedVLAEDA(base.ExpertAggregator):
     requires_activation_counts = True
 
     def __init__(self, cfg, model):
-        self._layer_weights = {}
+        self._expert_weights = {}
         super().__init__(cfg, model)
 
     def weight_mode(self, cfg):
@@ -44,26 +55,26 @@ class ExpertFedVLAEDA(base.ExpertAggregator):
 
     def summary_lines(self):
         return super().summary_lines() + [
-            "FedVLA-EDA: per-layer cosine weights from dispatch counts, experts only"
+            "FedVLA-EDA C: layer cosine weights times per-client expert dispatch fractions"
         ]
 
     def aggregate(self, server, res_clients):
         try:
             super().aggregate(server, res_clients)
         finally:
-            self._layer_weights.clear()
+            self._expert_weights.clear()
 
     def aggregate_expert(self, ctx):
         if ctx.token_counts is None:
             raise ValueError("FedVLA-EDA requires expert_token_counts")
         block = ctx.block_id
-        if block not in self._layer_weights:
+        if block not in self._expert_weights:
             rows = [ctx.token_counts[cid][block] for cid in ctx.client_ids]
-            self._layer_weights[block] = layer_weights(rows).to(ctx.client_updates)
+            self._expert_weights[block] = expert_weights(rows).to(ctx.client_updates)
 
-        # Share one weight vector across all experts, FCs and biases in the
-        # layer. Do not re-normalize over users of an individual expert.
-        return self._layer_weights[block] @ ctx.client_updates
+        # Both FC groups of an expert use the same client weights.
+        weights = self._expert_weights[block][:, ctx.expert_id]
+        return weights @ ctx.client_updates
 
 
 def build_aggregator(cfg, model):
