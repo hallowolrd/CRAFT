@@ -1,8 +1,9 @@
-"""Fed-MoE (IJCAI 2025, Eqs. 3-6) adapted to a single global Switch model.
+"""Fed-MoE (IJCAI 2025), B1 adaptation for a single global Switch model.
 
 Reserve 1% of training examples. Probe complete local classifiers and the
-pre-round global routers on the same examples. Average per-example row
-softmax weights, then mix matching expert IDs with the configured server_lr.
+pre-round global routers on the same examples. For each expert, average
+confidence over examples using its gate probabilities, then apply softmax
+over clients that dispatched tokens to it during this round.
 No separate main expert or server gate training: shared tensors use FedAvg.
 """
 
@@ -71,8 +72,18 @@ def sample_routes(logits, inputs):
     return torch.segment_reduce(probs.squeeze(0), "mean", lengths=lengths)
 
 
+def conditional_weights(gate, confidence, counts):
+    """Return [expert, client] weights. Dispatch counts only determine eligibility."""
+    scores = (gate.T @ confidence) / gate.sum(dim=0)[:, None].clamp_min(1e-12)
+    active = torch.as_tensor(counts, device=scores.device).T > 0
+    # Avoid softmax over all -inf for idle experts, then zero their entire row.
+    logits = scores.masked_fill(~active, -torch.inf)
+    logits = logits.masked_fill(~active.any(dim=1, keepdim=True), 0.0)
+    return logits.softmax(dim=1).masked_fill(~active, 0.0)
+
+
 @torch.no_grad()
-def probe_weights(model, states, batches):
+def probe_weights(model, states, batches, client_counts):
     """Return block -> [expert, selected client] correlations for this round."""
     probe = copy.deepcopy(model).eval()
     device = next(probe.parameters()).device
@@ -102,15 +113,16 @@ def probe_weights(model, states, batches):
     weights = {}
     for layer, pieces in routes.items():
         gate = torch.cat(pieces)
-        # [sample, expert, client]. Normalize across clients before averaging.
-        scores = gate.unsqueeze(-1) * confidence.unsqueeze(1)
-        weights[layer] = scores.softmax(dim=-1).mean(dim=0)
+        counts = [client[layer] for client in client_counts]
+        weights[layer] = conditional_weights(gate, confidence, counts)
         if not torch.isfinite(weights[layer]).all():
             raise FloatingPointError(f"Invalid Fed-MoE weights in block {layer}")
     return weights
 
 
 class ExpertFedMoE(base.ExpertAggregator):
+    requires_activation_counts = True
+
     def __init__(self, cfg, model, reference):
         self.reference = reference
         self._weights = {}
@@ -118,8 +130,8 @@ class ExpertFedMoE(base.ExpertAggregator):
 
     def summary_lines(self):
         return super().summary_lines() + [
-            f"Fed-MoE: {self.cfg.fed_moe_reference_size} held-out training samples, "
-            "per-sample gate/confidence weights for matching experts"
+            f"Fed-MoE B1: {self.cfg.fed_moe_reference_size} held-out training samples, "
+            "gate-weighted confidence, softmax over active clients only"
         ]
 
     def weight_mode(self, cfg):
@@ -129,7 +141,8 @@ class ExpertFedMoE(base.ExpertAggregator):
     def aggregate(self, server, res_clients):
         ids = self._resolve_selected_client_ids(server.cfg.m, res_clients)
         states = (res_clients["models"][i] for i in ids)
-        self._weights = probe_weights(server.model, states, self.reference)
+        counts = [res_clients["expert_token_counts"][i] for i in ids]
+        self._weights = probe_weights(server.model, states, self.reference, counts)
         try:
             super().aggregate(server, res_clients)
         finally:
