@@ -1,16 +1,15 @@
-"""Fed-MoE (IJCAI 2025), B1 adaptation for a single global Switch model.
+"""Fed-MoE (IJCAI 2025, Algorithm 1) on a shared Switch backbone.
 
-Reserve 1% of training examples. Probe complete local classifiers and the
-pre-round global routers on the same examples. For each expert, average
-confidence over examples using its gate probabilities, then apply softmax
-over clients that dispatched tokens to it during this round.
-No separate main expert or server gate training: shared tensors use FedAvg.
+Each client trains a single local FFN per sparse block. The server has one
+main and seven routed FFNs per block. Only FFNs participate in the two
+moving averages. The common backbone uses ordinary FedAvg.
 """
 
 import copy
 
 import numpy as np
 import torch
+from torch import nn
 from torch.utils.data import ConcatDataset, DataLoader, Subset
 
 import base
@@ -62,95 +61,219 @@ def reserve_reference(cfg, dataset):
     return list(loader)
 
 
-def sample_routes(logits, inputs):
-    """Average pre-top-k probabilities per image, sequence or whole question."""
-    probs = logits.float().softmax(-1)
-    if inputs.ndim == 4:
-        return probs.mean(dim=1)
-    # SwitchSmall8 packs non-padding tokens in input order across all options.
-    lengths = inputs.ne(0).flatten(1).sum(1)
-    return torch.segment_reduce(probs.squeeze(0), "mean", lengths=lengths)
+def set_lengths(model, args):
+    # SwitchSmall8 packs the valid tokens of all sequences into a single row.
+    x = args[0]
+    lengths = x.ne(0).flatten(1).sum(1) if x.ndim < 4 else None
+    for layer in model.moe_layers():
+        layer.lengths = lengths
 
 
-def conditional_weights(gate, confidence, counts):
-    """Return [expert, client] weights. Dispatch counts only determine eligibility."""
-    scores = (gate.T @ confidence) / gate.sum(dim=0)[:, None].clamp_min(1e-12)
-    active = torch.as_tensor(counts, device=scores.device).T > 0
-    # Avoid softmax over all -inf for idle experts, then zero their entire row.
-    logits = scores.masked_fill(~active, -torch.inf)
-    logits = logits.masked_fill(~active.any(dim=1, keepdim=True), 0.0)
-    return logits.softmax(dim=1).masked_fill(~active, 0.0)
+class ServerMoE(base.MoEFFN):
+    """A private client FFN, a dense server gate fit, or top-1 + main inference."""
+
+    def __init__(self, layer):
+        d, n = layer.router.in_features, layer.num_experts
+        # Retain the initialized bank and the base layer's diagnostic fields.
+        with torch.device("meta"):
+            super().__init__(d, layer.experts[0].fc1.out_features, n, 1,
+                             switch_dropout=0.0 if layer.switch else None)
+        self.experts = layer.experts
+        if n < 2:
+            raise ValueError("Fed-MoE requires one main and at least one routed expert")
+        self.router = nn.Linear(d, n - 1, bias=not self.switch).to(layer.router.weight)
+        self.alpha = nn.Parameter(layer.router.weight.new_tensor(0.9))
+        self.client = self.dense = False
+        self.lengths = self.response = None
+
+    def forward(self, x, *, aux=None):
+        main = self.experts[0](x)
+        self.last_token_count = x.shape[0] * x.shape[1]
+        if self.client:
+            if aux is not None:
+                aux.append(x.new_zeros(()))
+            if self.collect_dispatch_counts:
+                self.expert_dispatch_counts[0] += self.last_token_count
+            self.last_dispatch_count = self.last_token_count
+            return main
+
+        if self.lengths is None:
+            features = x.mean(1)
+        else:
+            features = torch.segment_reduce(x.squeeze(0), "mean", lengths=self.lengths)
+        q = self.router(features).float().softmax(-1)
+        if self.dense:
+            self.response = q
+        if self.lengths is None:
+            gates = q[:, None, :].expand(-1, x.size(1), -1)
+        else:
+            gates = q.repeat_interleave(self.lengths, 0, output_size=x.size(1)).unsqueeze(0)
+        routed = torch.zeros_like(main)
+        if self.dense:
+            for j, expert in enumerate(self.experts[1:]):
+                routed = routed + expert(x) * gates[..., j, None]
+        else:
+            # Eq. 10: the selected routed expert has weight 1 when L=1.
+            winner = gates.argmax(-1)
+            for j, expert in enumerate(self.experts[1:]):
+                mask = winner == j
+                if mask.any():
+                    routed[mask] = expert(x[mask])
+        return main.lerp(routed, self.alpha)
 
 
-@torch.no_grad()
-def probe_weights(model, states, batches, client_counts):
-    """Return block -> [expert, selected client] correlations for this round."""
-    probe = copy.deepcopy(model).eval()
-    device = next(probe.parameters()).device
-    batches = [base.move_batch_to_device(batch, device) for batch in batches]
-    routes = {}
-    handles = []
-    for i, block in enumerate(probe.blocks):
-        if isinstance(block.ffn, base.MoEFFN):
-            routes[i] = []
-            def capture(module, args, logits, layer=i):
-                routes[layer].append(sample_routes(logits, inputs))
-            handles.append(block.ffn.router.register_forward_hook(capture))
-    try:
-        for inputs, _ in batches:
-            probe(inputs)
-    finally:
-        for handle in handles:
-            handle.remove()
+class FedMoEClients(base.Clients):
+    def __init__(self, cfg, dataset, personal):
+        super().__init__(cfg, dataset)
+        self.local_policy = self
+        self.personal = personal
 
-    columns = []
-    for state in states:
-        probe.load_state_dict(state)
-        columns.append(torch.cat([
-            probe(x).float().softmax(-1).gather(1, y[:, None]) for x, y in batches
-        ]))
-    confidence = torch.cat(columns, dim=1)
-    weights = {}
-    for layer, pieces in routes.items():
-        gate = torch.cat(pieces)
-        counts = [client[layer] for client in client_counts]
-        weights[layer] = conditional_weights(gate, confidence, counts)
-        if not torch.isfinite(weights[layer]).all():
-            raise FloatingPointError(f"Invalid Fed-MoE weights in block {layer}")
-    return weights
+    def local_update(self, model_server, selected_clients, round_t):
+        self.pending = iter(map(int, selected_clients))
+        self.round = round_t
+        return super().local_update(model_server, selected_clients, round_t)
+
+    def prepare_round(self, model_server):
+        pass
+
+    def begin_batch(self, data, labels):
+        pass
+
+    def penalty(self, model, model_server):
+        return 0.0
+
+    def finish_client(self, model, client_i, res_clients):
+        pass
+
+    def begin_client(self, model):
+        cid = next(self.pending)
+        base.apply_model_state(model, self.personal.get(cid, {}))
+        for layer in model.moe_layers():
+            layer.client = True
 
 
-class ExpertFedMoE(base.ExpertAggregator):
-    requires_activation_counts = True
-
+class ExpertFedMoE(base.Aggregator):
     def __init__(self, cfg, model, reference):
-        self.reference = reference
-        self._weights = {}
         super().__init__(cfg, model)
+        self.shared_step_size = base.shared_step(cfg)
+        cfg.fed_moe_lambda = float(getattr(cfg, "fed_moe_lambda", 0.1))
+        self.expert_step_size = cfg.fed_moe_lambda
+        cfg.fed_moe_inner = int(getattr(cfg, "fed_moe_inner",
+                                        1 if cfg.dataset in base.TEXT_LENGTHS else 5))
+        if not 0 < self.expert_step_size < 1 or cfg.fed_moe_inner < 1:
+            raise ValueError("Require 0 < fed_moe_lambda < 1 and fed_moe_inner >= 1")
+        self.reference = [base.move_batch_to_device(b, cfg.device) for b in reference]
+        self.personal = {}
+        self.layers = {}
+        for i, block in enumerate(model.blocks):
+            if isinstance(block.ffn, base.MoEFFN):
+                block.ffn = ServerMoE(block.ffn)
+                self.layers[f"blocks.{i}.ffn"] = block.ffn
+        model.register_forward_pre_hook(set_lengths)
+        self.optimizer = torch.optim.Adam([
+            {"params": [p for layer in self.layers.values() for p in layer.router.parameters()],
+             "lr": 1e-4},
+            {"params": [layer.alpha for layer in self.layers.values()], "lr": 5e-7},
+        ])
 
-    def summary_lines(self):
-        return super().summary_lines() + [
-            f"Fed-MoE B1: {self.cfg.fed_moe_reference_size} held-out training samples, "
-            "gate-weighted confidence, softmax over active clients only"
-        ]
+    @torch.no_grad()
+    def confidences(self, model, uploads):
+        probe = copy.deepcopy(model).eval()
+        for layer in probe.moe_layers():
+            layer.client = True
+        columns = []
+        for state in uploads:
+            base.apply_model_state(probe, state)
+            columns.append(torch.cat([probe(x).float().softmax(-1).gather(1, y[:, None])
+                                      for x, y in self.reference]))
+        return torch.cat(columns, dim=1)
 
-    def weight_mode(self, cfg):
-        return "sample_count"
+    @torch.no_grad()
+    def correlations(self, model, confidence):
+        # Sum the outer products (Eq. 4) over the same ordered reference set.
+        responses = {key: [] for key in self.layers}
+        for x, _ in self.reference:
+            model(x)
+            for key, layer in self.layers.items():
+                responses[key].append(layer.response)
+        return {key: torch.cat(q).T @ confidence for key, q in responses.items()}
+
+    @torch.no_grad()
+    def move_experts(self, correlations, uploads):
+        for key, layer in self.layers.items():
+            routed = correlations[key].softmax(dim=1)
+            for field in layer.experts[0].state_dict():
+                local = torch.stack([s[f"{key}.experts.0.{field}"] for s in uploads])
+                targets = torch.cat([local.mean(0, keepdim=True),
+                                     (routed @ local.flatten(1)).view(-1, *local.shape[1:])])
+                for expert, target in zip(layer.experts, targets):
+                    expert.state_dict()[field].lerp_(target, self.expert_step_size)
+
+    @torch.enable_grad()
+    def fit_gate(self, model):
+        # Eq. 9: freeze shared parameters and all expert weights on the server.
+        for x, y in self.reference:
+            self.optimizer.zero_grad(set_to_none=True)
+            predictions = model(x)
+            entropy = []
+            for layer in self.layers.values():
+                q = layer.response
+                entropy.append(-(q * q.clamp_min(1e-12).log()).sum(1).mean())
+            loss = model.loss(predictions, y) + 1e-3 * torch.stack(entropy).mean()
+            loss.backward()
+            self.optimizer.step()
+            with torch.no_grad():
+                for layer in self.layers.values():
+                    layer.alpha.clamp_(0, 1)
+
+    @torch.no_grad()
+    def synchronize(self, ids, uploads, correlations):
+        # Eqs. 11-13: column normalization and a moving average for each client.
+        for key, layer in self.layers.items():
+            raw = correlations[key]
+            main = (1 - layer.alpha).expand(1, len(ids))
+            weights = torch.cat([main, layer.alpha * raw]).softmax(0)
+            for field in layer.experts[0].state_dict():
+                name = f"{key}.experts.0.{field}"
+                bank = torch.stack([expert.state_dict()[field] for expert in layer.experts])
+                decoded = (weights.T @ bank.flatten(1)).view(-1, *bank.shape[1:])
+                for cid, state, target in zip(ids, uploads, decoded):
+                    self.personal.setdefault(cid, {})[name] = target.lerp(
+                        state[name], self.expert_step_size).cpu()
 
     @torch.no_grad()
     def aggregate(self, server, res_clients):
-        ids = self._resolve_selected_client_ids(server.cfg.m, res_clients)
-        states = (res_clients["models"][i] for i in ids)
-        counts = [res_clients["expert_token_counts"][i] for i in ids]
-        self._weights = probe_weights(server.model, states, self.reference, counts)
+        model = server.model
+        ids, models = res_clients["selected_clients"], res_clients["models"]
+        uploads = [models[cid] for cid in ids]
+        confidence = self.confidences(model, uploads)
+        current = model.state_dict()
+        prefixes = tuple(key + "." for key in self.layers)
+        shared = base.sample_weighted_fedavg_state(
+            current, models, ids, self.cfg.sample_weights, self.shared_step_size,
+            skip_names={k for k in current if k.startswith(prefixes)})
+        base.apply_model_state(model, shared)
+        flags = [p.requires_grad for p in model.parameters()]
+        training = model.training
         try:
-            super().aggregate(server, res_clients)
+            model.eval().requires_grad_(False)
+            for layer in self.layers.values():
+                layer.dense = True
+                layer.router.requires_grad_(True)
+                layer.alpha.requires_grad_(True)
+            for _ in range(self.cfg.fed_moe_inner):
+                self.move_experts(self.correlations(model, confidence), uploads)
+                self.fit_gate(model)
+            self.synchronize(ids, uploads, self.correlations(model, confidence))
         finally:
-            self._weights.clear()
-
-    def aggregate_expert(self, ctx):
-        weights = self._weights[ctx.block_id][ctx.expert_id]
-        return weights.to(ctx.client_updates) @ ctx.client_updates
+            self.optimizer.zero_grad(set_to_none=True)
+            for layer in self.layers.values():
+                layer.dense = False
+                layer.response = None
+            for p, flag in zip(model.parameters(), flags):
+                p.requires_grad_(flag)
+            model.train(training)
+        server.state = model.state_dict()
 
 
 def main():
@@ -160,7 +283,8 @@ def main():
     dataset = base.init_dataset(cfg)
     reference = reserve_reference(cfg, dataset)
     server = base.Server(cfg, lambda config, model: ExpertFedMoE(config, model, reference))
-    clients = base.Clients(cfg, dataset)
+    server.state = server.model.state_dict()
+    clients = FedMoEClients(cfg, dataset, server.algorithm.personal)
     base.FL_train(cfg, server, clients, dataset)
     return 0
 

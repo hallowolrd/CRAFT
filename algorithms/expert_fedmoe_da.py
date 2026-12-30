@@ -1,8 +1,8 @@
-"""FedMoE-DA adapted to a single global Switch model (A2).
+"""FedMoE-DA (Algorithm 1, Eqs. 8-11) with partial participation.
 
-Query active local experts with the post-FedAvg global router. The retained
-experts are mixed directly, without a second sample-weighted reduction.
-This is a centralized adaptation, not personalized P2P training.
+Simulate peer exchange with a CPU bank of the latest available client
+experts. Only the shared backbone is broadcast. The global test model uses
+a sample-weighted readout of participating clients' private MoE layers.
 """
 
 import math
@@ -16,101 +16,122 @@ import base
 ALGORITHM_NAME = "expert_fedmoe_da"
 
 
-def mixing_matrix(global_router, proxies, active, neighbors, temperature):
-    """Global targets x local sources, ordered by client then expert."""
-    targets = F.normalize(global_router.float(), dim=1)
-    sources = F.normalize(proxies.float(), dim=1)
-    scores = (targets @ sources.T).clamp_(-1, 1)
+def mixing_matrix(proxies, neighbors, temperature):
+    """One target per client/expert, self plus P nearest proxies (keep ties)."""
+    rows = F.normalize(proxies.float(), dim=1)
+    scores = (rows @ rows.T).clamp_(-1, 1)
+    scores.fill_diagonal_(1.0)
     if neighbors == 0:
-        return torch.zeros_like(scores)
-
-    # There is no self entry for a global query. Keep ties at the P-th
-    # active score, or all active sources when fewer than P are available.
-    scores.masked_fill_(~active.flatten(), -torch.inf)
-    k = min(neighbors, scores.size(1))
-    cutoff = scores.topk(k, dim=1).values[:, -1:]
+        return torch.eye(len(rows), device=scores.device)
+    cutoff = scores.topk(min(neighbors + 1, len(rows)), dim=1).values[:, -1:]
     scores.masked_fill_(scores < cutoff, -torch.inf)
-    # Avoid softmax(-inf, ..., -inf) for an entirely idle layer.
-    valid = torch.isfinite(scores.amax(dim=1, keepdim=True))
-    logits = (scores - 1.0).masked_fill(~valid, 0.0) / temperature
-    return torch.softmax(logits, dim=1).masked_fill(~valid, 0.0)
+    return ((scores - 1.0) / temperature).softmax(1)
 
 
-class ExpertFedMoEDA(base.ExpertAggregator):
-    requires_activation_counts = True
+class PrivateClients(base.Clients):
+    def __init__(self, cfg, dataset, algorithm):
+        super().__init__(cfg, dataset)
+        self.local_policy = self
+        self.algorithm = algorithm
 
+    def local_update(self, model_server, selected_clients, round_t):
+        self.pending = iter(map(int, selected_clients))
+        self.round = round_t
+        return super().local_update(model_server, selected_clients, round_t)
+
+    def prepare_round(self, model_server):
+        pass
+
+    def begin_batch(self, data, labels):
+        pass
+
+    def penalty(self, model, model_server):
+        return 0.0
+
+    def finish_client(self, model, client_i, res_clients):
+        pass
+
+    def begin_client(self, model):
+        cid = next(self.pending)
+        base.apply_model_state(model, self.algorithm.private.get(cid, self.algorithm.initial))
+
+
+class ExpertFedMoEDA(base.Aggregator):
     def __init__(self, cfg, model):
+        super().__init__(cfg, model)
+        self.shared_step_size = base.shared_step(cfg)
+        self.expert_step_size = float(cfg.server_lr)
         self.neighbors = int(getattr(cfg, "fedmoe_da_neighbors", 5))
         self.temperature = float(getattr(cfg, "fedmoe_da_temperature", 1.0))
-        if self.neighbors < 0 or not (0 < self.temperature < math.inf):
-            raise ValueError("FedMoE-DA requires P >= 0 and finite temperature > 0")
-        self._matches = {}
-        self._shared = None
-        self._counts = None
-        super().__init__(cfg, model)
+        self.interval = int(getattr(cfg, "fedmoe_da_interval", 5))
+        if self.neighbors < 0 or not (0 < self.temperature < math.inf) or self.interval < 1:
+            raise ValueError("FedMoE-DA needs P >= 0, finite temperature > 0 and I >= 1")
+        cfg.fedmoe_da_neighbors = self.neighbors
+        cfg.fedmoe_da_temperature = self.temperature
+        cfg.fedmoe_da_interval = self.interval
+        self.layers = {name: list(layer.experts[0].state_dict())
+                       for name, layer in model.named_modules() if isinstance(layer, base.MoEFFN)}
+        prefixes = tuple(name + "." for name in self.layers)
+        self.initial = {k: v.detach().to("cpu", copy=True)
+                        for k, v in model.state_dict().items() if k.startswith(prefixes)}
+        self.private = {}
+        self.order = {}
+        self.matrix = {}
+        self.round = 0
 
-    def summary_lines(self):
-        return super().summary_lines() + [
-            f"FedMoE-DA A2: post-FedAvg router, active sources only, "
-            f"P={self.neighbors}, temperature={self.temperature:g}"
-        ]
+    def refresh(self):
+        # Client identities, not participation order, determine the row mapping.
+        self.order = {cid: k for k, cid in enumerate(sorted(self.private))}
+        for name in self.layers:
+            proxies = torch.cat([self.private[c][name + ".router.weight"] for c in self.order])
+            self.matrix[name] = mixing_matrix(proxies, self.neighbors, self.temperature)
 
-    def weight_mode(self, cfg):
-        return "sample_count"
+    def exchange(self, name, fields, ids, merged):
+        # A new participant keeps its own copy until included in a refresh.
+        targets = [cid for cid in ids if cid in self.order]
+        if not targets or not self.neighbors:
+            return
+        n = self.cfg.num_experts
+        rows = [self.order[cid] * n + e for cid in targets for e in range(n)]
+        weights = self.matrix[name][rows]
+        # Fetch only requested slots from a common pre-merge snapshot.
+        sources = weights.any(0).nonzero().flatten()
+        peers = list(self.order)
+        slots = [(peers[k // n], k % n) for k in sources.tolist()]
+        weights = weights[:, sources].to(self.cfg.device)
+        for field in fields:
+            keys = [f"{name}.experts.{e}.{field}" for e in range(n)]
+            values = torch.stack([self.private[cid][keys[e]] for cid, e in slots])
+            mixed = (weights @ values.flatten(1).to(weights)).cpu().view(-1, *values.shape[1:])
+            for i, cid in enumerate(targets):
+                for e, key in enumerate(keys):
+                    local = self.private[cid][key]
+                    merged[cid][key] = local.lerp(mixed[i * n + e].to(local), self.expert_step_size)
 
+    @torch.no_grad()
     def aggregate(self, server, res_clients):
-        try:
-            self._counts = res_clients["expert_token_counts"]
-            super().aggregate(server, res_clients)
-        finally:
-            self._matches.clear()
-            self._shared = self._counts = None
+        ids, models = res_clients["selected_clients"], res_clients["models"]
+        current = server.model.state_dict()
+        state = base.sample_weighted_fedavg_state(
+            current, models, ids, self.cfg.sample_weights, self.shared_step_size,
+            skip_names=set(self.initial))
+        for cid in ids:
+            self.private[cid] = {k: models[cid][k].detach().to("cpu", copy=True) for k in self.initial}
+        merged = {cid: self.private[cid].copy() for cid in ids}
+        for name, fields in self.layers.items():
+            self.exchange(name, fields, ids, merged)
+        self.private.update(merged)
+        # Algorithm 1 uses the previous A for this exchange, then publishes A.
+        if self.round % self.interval == 0:
+            self.refresh()
+        self.round += 1
 
-    def _shared_fedavg_state(self, **kwargs):
-        # Reuse exactly the router that base will install for the next round.
-        self._shared = super()._shared_fedavg_state(**kwargs)
-        return self._shared
-
-    def _block_matches(self, block, states, ids, device):
-        router = f"blocks.{block}.ffn.router.weight"
-        target = self._shared[router].to(device)
-        proxies = torch.cat([state[router].to(device) for state in states])
-        active = torch.as_tensor(
-            [self._counts[cid][block] for cid in ids], device=device
-        ) > 0
-        weights = mixing_matrix(
-            target, proxies, active, self.neighbors, self.temperature
-        ).view(target.size(0), len(ids), target.size(0))
-        # Transfer indices once per block, reusing the same sources for both FCs.
-        matches = [[] for _ in range(target.size(0))]
-        for e, client, source in weights.nonzero().tolist():
-            matches[e].append((client, source, weights[e, client, source]))
-        return matches
-
-    def _stack_group_updates(self, group, client_state_by_id, current_state,
-                             selected_client_ids, device):
-        """One preweighted contribution per client to the global target."""
-        block, target = base.parse_expert_group_key(group["key"])
-        states = [client_state_by_id[i] for i in selected_client_ids]
-        if block not in self._matches:
-            self._matches[block] = self._block_matches(
-                block, states, selected_client_ids, device
-            )
-        names = group["names"]
-        reference = torch.cat([current_state[n].to(device).flatten() for n in names])
-        updates = reference.new_zeros((len(states), reference.numel()))
-        for client, source, weight in self._matches[block][target]:
-            source_names = [
-                n.replace(f".experts.{target}.", f".experts.{source}.") for n in names
-            ]
-            local = torch.cat([states[client][n].to(device).flatten() for n in source_names])
-            # Always subtract from the target, even for a different source ID.
-            updates[client].add_((reference - local) * weight)
-        return updates
-
-    def aggregate_expert(self, ctx):
-        # Base applies the expert step once. No matches means a zero update.
-        return ctx.client_updates.sum(dim=0)
+        # Evaluation only. PrivateClients replaces this view before SGD.
+        readout = base.sample_weighted_fedavg_state(
+            {k: current[k].cpu() for k in self.initial}, merged, ids, self.cfg.sample_weights, 1.0)
+        state.update(readout)
+        base.apply_model_state(server.model, state)
+        server.state = server.model.state_dict()
 
 
 def build_aggregator(cfg, model):
@@ -118,7 +139,15 @@ def build_aggregator(cfg, model):
 
 
 def main():
-    return base.main(ALGORITHM_NAME, build_aggregator)
+    cfg = base.load_cfg(base.args_parser(ALGORITHM_NAME), algorithm_name=ALGORITHM_NAME)
+    base.set_seed(cfg.seed)
+    base.select_device(cfg)
+    dataset = base.init_dataset(cfg)
+    server = base.Server(cfg, build_aggregator)
+    server.state = server.model.state_dict()
+    clients = PrivateClients(cfg, dataset, server.algorithm)
+    base.FL_train(cfg, server, clients, dataset)
+    return 0
 
 
 if __name__ == "__main__":

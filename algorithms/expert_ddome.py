@@ -1,16 +1,13 @@
-"""DDOME (NeurIPS 2025) adapted to the shared Switch backbone.
+"""DDOME (NeurIPS 2025, Algorithm 1) with layer-wise Switch experts.
 
-Use one diverse anchor per expert index across blocks. Normal clients rank
-experts per layer on their local data before training. Existing routers serve
-as rankers instead of a separate common encoder/MLP. Keep global evaluation,
-the shared FedAvg step and the project's expert server step. Full state dicts
-are still transmitted in this simulator; no communication savings are claimed.
+Use detached, pooled Switch features in place of the paper's pretrained
+common encoder. In global evaluation each example can choose any expert,
+without fitting on test clients. All eight slots stay in the simulator.
 """
-
-from functools import partial
 
 import numpy as np
 import torch
+from torch import nn
 import torch.nn.functional as F
 
 import base
@@ -20,54 +17,13 @@ ALGORITHM_NAME = "expert_ddome"
 
 
 def choose_anchors(cfg, dataset):
-    """Cover dominant classes, then maximize reliability-weighted diversity."""
-    if cfg.m < cfg.num_experts:
-        raise ValueError("DDOME needs at least one client per expert index")
-    labels = np.asarray(dataset["train"].labels, dtype=np.int64)
+    """Appendix A: sample from the existing Dirichlet population."""
     splits = dataset["split_dict"]["train"]
-    hist = np.stack([np.bincount(labels[splits[i]], minlength=cfg.num_classes)
-                     for i in range(cfg.m)])
-    # Seeded ordering breaks ties without consuming the training RNG.
-    order = np.random.default_rng(cfg.seed).permutation(cfg.m)
-    hist = hist[order]
-    sizes = hist.sum(axis=1)
-    available = sizes > 0
-    if available.sum() < cfg.num_experts:
+    eligible = [i for i in range(cfg.m) if len(splits[i])]
+    if len(eligible) < cfg.num_experts:
         raise ValueError("DDOME needs one nonempty client per expert")
-    profiles = hist / sizes.clip(min=1)[:, None]
-    reliability = sizes / (sizes + cfg.bs)
-    distances = np.ones(cfg.m)
-    selected = []
-
-    def select(i):
-        selected.append(int(order[i]))
-        available[i] = False
-        delta = np.linalg.norm(profiles - profiles[i], axis=1)
-        if len(selected) == 1:
-            distances[:] = delta
-        else:
-            np.minimum(distances, delta, out=distances)
-
-    if cfg.num_classes <= cfg.num_experts:
-        dominant = hist.argmax(axis=1)
-        # Reserve dominant representatives before filling classes with none.
-        for label in np.unique(dominant[available]):
-            candidates = available & (dominant == label)
-            score = profiles[:, label] * reliability
-            select(np.where(candidates, score, -np.inf).argmax())
-        for label in np.setdiff1d(np.arange(cfg.num_classes), dominant[sizes > 0]):
-            candidates = available & (hist[:, label] > 0)
-            if candidates.any():
-                score = profiles[:, label] * reliability
-                select(np.where(candidates, score, -np.inf).argmax())
-
-    # With more classes than experts, start from the most reliable client.
-    while len(selected) < cfg.num_experts:
-        score = reliability * distances
-        if not score[available].any():
-            score = reliability  # remaining profiles duplicate existing anchors
-        select(np.where(available, score, -np.inf).argmax())
-    return selected
+    return np.random.default_rng(cfg.seed).choice(
+        eligible, cfg.num_experts, replace=False).tolist()
 
 
 class DDOMEServer(base.Server):
@@ -90,51 +46,87 @@ class DDOMEServer(base.Server):
         return self.active_clients
 
 
+def set_lengths(model, args):
+    # SwitchSmall8 packs the valid tokens of all sequences into a single row.
+    x = args[0]
+    lengths = x.ne(0).flatten(1).sum(1) if x.ndim < 4 else None
+    for layer in model.moe_layers():
+        layer.lengths = lengths
+
+
+class RankedFFN(base.MoEFFN):
+    def __init__(self, layer):
+        d, n = layer.router.in_features, layer.num_experts
+        # Retain the initialized bank and the base layer's diagnostic fields.
+        with torch.device("meta"):
+            super().__init__(d, layer.experts[0].fc1.out_features, n, 1,
+                             switch_dropout=0.0 if layer.switch else None)
+        self.experts = layer.experts
+        self.router = nn.Sequential(nn.Linear(d, d), nn.ReLU(), layer.router).to(layer.router.weight)
+        self.anchor = self.candidates = self.lengths = self.rank_loss = self.total = None
+
+    def forward(self, x, *, aux=None):
+        if self.lengths is None:
+            features = x.mean(1)
+        else:
+            features = torch.segment_reduce(x.squeeze(0), "mean", lengths=self.lengths)
+        logits = self.router(features.detach())
+        probs = logits.float().softmax(-1)
+        if self.total is not None:
+            self.total.add_(probs.sum(0))
+        if aux is not None:
+            aux.append(logits.new_zeros(()))
+        self.last_token_count = x.size(0) * x.size(1)
+        if self.anchor is not None:
+            target = logits.new_full((len(logits),), self.anchor, dtype=torch.long)
+            self.rank_loss = F.cross_entropy(logits, target)
+            if self.collect_dispatch_counts:
+                self.expert_dispatch_counts[self.anchor] += self.last_token_count
+            self.last_dispatch_count = self.last_token_count
+            return self.experts[self.anchor](x)
+
+        if self.lengths is not None:
+            probs = probs.repeat_interleave(self.lengths, dim=0, output_size=x.size(1)).unsqueeze(0)
+        else:
+            probs = probs.unsqueeze(1).expand(-1, x.size(1), -1)
+        if self.candidates is not None:
+            # Normal clients train both experts with the full ranker probabilities.
+            self.last_dispatch_count = len(self.candidates) * self.last_token_count
+            out = torch.zeros_like(x)
+            for j in self.candidates:
+                if self.collect_dispatch_counts:
+                    self.expert_dispatch_counts[j] += self.last_token_count
+                out = out + probs[..., j, None] * self.experts[j](x)
+            return out
+
+        # Hard top-1 classification at inference and during the ranking pass.
+        winner = probs.argmax(-1)
+        out = torch.zeros_like(x)
+        for j, expert in enumerate(self.experts):
+            mask = winner == j
+            if mask.any():
+                out[mask] = expert(x[mask])
+        self.last_dispatch_count = self.last_token_count
+        return out
+
+
 @torch.no_grad()
 def rank_local(model, cfg, dataset):
-    """Pair the best mean router response with a complementary expert."""
-    scores = []
-    handles = []
-
-    def observe(router, args, logits, *, score):
-        probs = logits.float().softmax(-1)
-        if inputs.ndim == 4:
-            means = probs.mean(1)
-        else:
-            # SwitchSmall8 packs valid tokens; count all options per question.
-            lengths = inputs.ne(0).flatten(1).sum(1)
-            means = torch.segment_reduce(probs.squeeze(0), "mean", lengths=lengths)
-        score.append(means)
-
+    """Sum example-level scores over the entire local training split."""
+    layers = model.moe_layers()
     model.eval()
     try:
-        for layer in model.moe_layers():
-            score = []
-            scores.append(score)
-            handles.append(layer.router.register_forward_hook(partial(observe, score=score)))
+        for layer in layers:
+            layer.total = torch.zeros(layer.num_experts, device=cfg.device)
         for batch in base.init_data_loader(cfg, dataset, shuffle=False):
             inputs, _ = base.move_batch_to_device(batch, cfg.device)
             model(inputs)
+        for layer in layers:
+            layer.candidates = layer.total.topk(cfg.ddome_candidates).indices.tolist()
     finally:
-        for handle in handles:
-            handle.remove()
+        for layer in layers:
+            layer.total = None
         model.train()
-    choices = []
-    for batches in scores:
-        responses = torch.cat(batches, dim=0)
-        ranking = responses.mean(dim=0).topk(cfg.ddome_candidates).indices
-        if cfg.ddome_candidates >= 2:
-            # Reward improvements on individual examples over the first choice.
-            best = responses.index_select(1, ranking[:1])
-            gain = (responses - best).clamp_min_(0).sum(dim=0)
-            gain.index_fill_(0, ranking[:1], -torch.inf)
-            value, index = gain.max(dim=0)
-            second = torch.where(value > 0, index, ranking[1])
-            # Keep additional candidates distinct if a wider top-k is configured.
-            tail = torch.where(ranking[2:] == second, ranking[1], ranking[2:])
-            ranking = torch.cat((ranking[:1], second.view(1), tail))
-        choices.append(ranking)
-    return choices
 
 
 class DDOMEClients(base.Clients):
@@ -154,38 +146,21 @@ class DDOMEClients(base.Clients):
 
     def begin_client(self, model):
         self.cid = next(self.pending)
-        self.anchor = self.anchor_map.get(self.cid)
-        if self.anchor is None:
-            choices = rank_local(model, self.cfg, base.DatasetSplit(self.datasets, self.cid))
-        self.handles = []
-        for i, layer in enumerate(model.moe_layers()):
-            mask = torch.ones(layer.num_experts, dtype=torch.bool, device=self.device)
-            if self.anchor is not None:
-                layer.top_k = 1
-                mask[self.anchor] = False
-            else:
-                mask[choices[i]] = False
-            self.handles.append(layer.router.register_forward_hook(
-                partial(self.restrict, mask=mask)))
+        anchor = self.anchor_map.get(self.cid)
+        if anchor is None:
+            rank_local(model, self.cfg, base.DatasetSplit(self.datasets, self.cid))
+        else:
+            for layer in model.moe_layers():
+                layer.anchor = anchor
 
     def begin_batch(self, data, labels):
-        self.losses = []
-
-    def restrict(self, router, args, logits, *, mask):
-        if self.anchor is not None:
-            # Independent ranker supervision: do not train the backbone or
-            # earlier experts through the anchor classification objective.
-            scores = F.linear(args[0].detach(), router.weight, router.bias)
-            self.losses.append(-scores.float().log_softmax(-1)[..., self.anchor].mean())
-        return logits.masked_fill(mask, -torch.inf)
+        pass
 
     def penalty(self, model, model_server):
-        return torch.stack(self.losses).mean() if self.losses else 0.0
+        losses = [layer.rank_loss for layer in model.moe_layers() if layer.rank_loss is not None]
+        return torch.stack(losses).mean() if losses else 0.0
 
     def finish_client(self, model, client_i, res_clients):
-        for handle in self.handles:
-            handle.remove()
-        self.losses.clear()
         if self.cid != client_i:
             raise RuntimeError("DDOME client order mismatch")
 
@@ -208,6 +183,10 @@ class ExpertDDOME(base.ExpertAggregator):
 
 
 def build_aggregator(cfg, model):
+    for block in model.blocks:
+        if isinstance(block.ffn, base.MoEFFN):
+            block.ffn = RankedFFN(block.ffn)
+    model.register_forward_pre_hook(set_lengths)
     return ExpertDDOME(cfg, model)
 
 
@@ -218,8 +197,9 @@ def main():
     dataset = base.init_dataset(cfg)
     cfg.ddome_anchors = choose_anchors(cfg, dataset)
     cfg.ddome_anchor_fraction = 0.30
-    cfg.ddome_candidates = min(cfg.num_experts, max(2, cfg.top_k))
+    cfg.ddome_candidates = min(cfg.num_experts, 2)
     server = DDOMEServer(cfg, build_aggregator)
+    server.state = server.model.state_dict()
     clients = DDOMEClients(cfg, dataset)
     base.FL_train(cfg, server, clients, dataset)
     return 0
