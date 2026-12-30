@@ -1,8 +1,8 @@
 """Fed-MoE (IJCAI 2025, Algorithm 1) on a shared Switch backbone.
 
 Each client trains a single local FFN per sparse block. The server has one
-main and seven routed FFNs per block. Only FFNs participate in the two
-moving averages. The common backbone uses ordinary FedAvg.
+main and seven routed FFNs per block. The single shared backbone and head
+follow the main expert's update. Only FFNs have separate routed copies.
 """
 
 import copy
@@ -155,13 +155,14 @@ class FedMoEClients(base.Clients):
 class ExpertFedMoE(base.Aggregator):
     def __init__(self, cfg, model, reference):
         super().__init__(cfg, model)
-        self.shared_step_size = base.shared_step(cfg)
         cfg.fed_moe_lambda = float(getattr(cfg, "fed_moe_lambda", 0.1))
-        self.expert_step_size = cfg.fed_moe_lambda
+        self.shared_step_size = self.expert_step_size = cfg.fed_moe_lambda
         cfg.fed_moe_inner = int(getattr(cfg, "fed_moe_inner",
                                         1 if cfg.dataset in base.TEXT_LENGTHS else 5))
         if not 0 < self.expert_step_size < 1 or cfg.fed_moe_inner < 1:
             raise ValueError("Require 0 < fed_moe_lambda < 1 and fed_moe_inner >= 1")
+        cfg.fed_moe_shared_rule = "uniform_main_ema_per_inner_step"
+        cfg.fed_moe_shared_round_mix = 1 - (1 - self.shared_step_size) ** cfg.fed_moe_inner
         self.reference = [base.move_batch_to_device(b, cfg.device) for b in reference]
         self.personal = {}
         self.layers = {}
@@ -247,12 +248,12 @@ class ExpertFedMoE(base.Aggregator):
         ids, models = res_clients["selected_clients"], res_clients["models"]
         uploads = [models[cid] for cid in ids]
         confidence = self.confidences(model, uploads)
-        current = model.state_dict()
+        # Eq. 6 uses the arithmetic mean of participating models. Compute
+        # this fixed target once, excluding the server gate, alpha and FFNs.
         prefixes = tuple(key + "." for key in self.layers)
-        shared = base.sample_weighted_fedavg_state(
-            current, models, ids, self.cfg.sample_weights, self.shared_step_size,
-            skip_names={k for k in current if k.startswith(prefixes)})
-        base.apply_model_state(model, shared)
+        shared = {k: v for k, v in model.state_dict().items()
+                  if v.is_floating_point() and not k.startswith(prefixes)}
+        target = base.sample_weighted_fedavg_state(shared, models, ids, [1.0] * self.cfg.m, 1.0)
         flags = [p.requires_grad for p in model.parameters()]
         training = model.training
         try:
@@ -262,7 +263,11 @@ class ExpertFedMoE(base.Aggregator):
                 layer.router.requires_grad_(True)
                 layer.alpha.requires_grad_(True)
             for _ in range(self.cfg.fed_moe_inner):
-                self.move_experts(self.correlations(model, confidence), uploads)
+                # Compute both updates from the same pre-update server model.
+                correlations = self.correlations(model, confidence)
+                for name, value in shared.items():
+                    value.lerp_(target[name], self.shared_step_size)
+                self.move_experts(correlations, uploads)
                 self.fit_gate(model)
             self.synchronize(ids, uploads, self.correlations(model, confidence))
         finally:

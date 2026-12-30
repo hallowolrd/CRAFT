@@ -3,6 +3,8 @@
 Use detached, pooled Switch features in place of the paper's pretrained
 common encoder. In global evaluation each example can choose any expert,
 without fitting on test clients. All eight slots stay in the simulator.
+Average ranker and expert copies by contributor. The separately trained
+Switch backbone and global classifier retain sample weighting.
 """
 
 import numpy as np
@@ -168,18 +170,41 @@ class DDOMEClients(base.Clients):
 class ExpertDDOME(base.ExpertAggregator):
     requires_activation_counts = True
 
+    def __init__(self, cfg, model):
+        self.ranker_names = {k for k in model.state_dict() if ".ffn.router." in k}
+        cfg.ddome_shared_rule = "uniform_ranker_sample_weighted_backbone_and_head"
+        cfg.expert_rho_mode = "uniform"
+        super().__init__(cfg, model)
+
     def weight_mode(self, cfg):
-        return "sample_count"
+        return "uniform"
+
+    def summary_lines(self):
+        return [
+            f"DDOME: {self.total_numel:,} parameters, {self.expert_numel:,} expert parameters",
+            f"Experts: mean over dispatching clients only (step {self.expert_step_size:g})",
+            f"Rankers: mean over participating clients (step {self.shared_step_size:g})",
+            f"Backbone and classifier: sample-weighted FedAvg (step {self.shared_step_size:g})",
+        ]
+
+    def _shared_fedavg_state(self, current_state, client_state_by_id, selected_client_ids):
+        # Algorithm 1: every participating client returns the ranker Wr.
+        state = base.sample_weighted_fedavg_state(
+            current_state, client_state_by_id, selected_client_ids, self.cfg.sample_weights,
+            self.shared_step_size, skip_names=self.expert_names.union(self.ranker_names))
+        rankers = {k: current_state[k] for k in self.ranker_names}
+        state.update(base.sample_weighted_fedavg_state(
+            rankers, client_state_by_id, selected_client_ids, [1.0] * self.cfg.m,
+            self.shared_step_size))
+        return state
 
     def aggregate_expert(self, ctx):
-        # FedAvg restricted to clients that actually dispatched tokens here.
-        # Counts are membership indicators, not extra weights.
+        # Each copy of Wi gets one vote, regardless of sample or token count.
         active = [j for j, cid in enumerate(ctx.client_ids)
                   if ctx.token_counts[cid][ctx.block_id][ctx.expert_id] > 0]
         if not active:
             return torch.zeros_like(ctx.client_updates[0])
-        weights = ctx.weights[active]
-        return (weights / weights.sum()) @ ctx.client_updates[active]
+        return ctx.client_updates[active].mean(0)
 
 
 def build_aggregator(cfg, model):

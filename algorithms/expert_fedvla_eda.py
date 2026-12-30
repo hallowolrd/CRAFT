@@ -1,7 +1,8 @@
 """FedVLA (ICCV 2025, Eqs. 3-9) on the common Switch trunk.
 
-EDA applies to sparse FFNs and their gates. The other shared parameters
-including stem and head use the common sample-weighted FedAvg rule.
+EDA covers complete Transformer blocks. Parameters outside the blocks
+(input, shared position bias, final norm and head) use sample weights
+to retain one global classifier instead of personalized endpoints.
 """
 
 import torch
@@ -87,13 +88,24 @@ class ExpertFedVLAEDA(base.Aggregator):
         self.shared_step_size = base.shared_step(cfg)
         self.expert_step_size = float(cfg.server_lr)
         cfg.fedvla_threshold_scale = 0.5
-        self.sparse = {}
         scores = []  # deepcopy preserves sharing within, never across, clients
         indices = [i for i, block in enumerate(model.blocks) if isinstance(block.ffn, base.MoEFFN)]
+        if not indices:
+            raise ValueError("FedVLA-EDA requires at least one sparse block")
         for i in indices:
             block = model.blocks[i]
             block.ffn = DualGateFFN(block.ffn, scores, i == indices[0], i == indices[-1])
-            self.sparse[i] = [f"blocks.{i}.ffn.{key}" for key in block.ffn.state_dict()]
+
+        # A dense block has no dispatch vector. Assign it to the next sparse
+        # block, or the last one for a dense tail. Default: 01, 23, 45.
+        self.trunk = {i: [] for i in indices}
+        owners = []
+        for i, block in enumerate(model.blocks):
+            owner = next((j for j in indices if j >= i), indices[-1])
+            owners.append(owner)
+            self.trunk[owner].extend(f"blocks.{i}.{k}" for k in block.state_dict())
+        cfg.fedvla_eda_block_sources = owners
+        cfg.fedvla_shared_rule = "eda_blocks_sample_weighted_endpoints"
 
     @torch.no_grad()
     def aggregate(self, server, res_clients):
@@ -101,17 +113,24 @@ class ExpertFedVLAEDA(base.Aggregator):
         current = server.model.state_dict()
         state = base.sample_weighted_fedavg_state(
             current, models, ids, self.cfg.sample_weights, self.shared_step_size,
-            skip_names={key for names in self.sparse.values() for key in names})
-        for block, names in self.sparse.items():
+            skip_names={key for names in self.trunk.values() for key in names})
+        for block, names in self.trunk.items():
             counts = [res_clients["expert_token_counts"][cid][block] for cid in ids]
             weights = layer_weights(counts).tolist()
-            # Eq. 9 gives one weight per client and layer, including idle slots.
+            if not any(weights):
+                continue  # No dispatch signal anywhere in this group.
+            # Eq. 9 gives one weight per client for the entire group. Preserve
+            # the existing step overrides for sparse FFNs and shared tensors.
+            sparse_prefix = f"blocks.{block}.ffn."
             for name in names:
                 old = current[name]
+                if not old.is_floating_point():
+                    continue
                 update = torch.zeros_like(old)
-                for cid, weight in zip(ids, weights):
+                for cid, weight in zip(ids, weights, strict=True):
                     update.add_(models[cid][name] - old, alpha=weight)
-                state[name] = old + self.expert_step_size * update
+                step = self.expert_step_size if name.startswith(sparse_prefix) else self.shared_step_size
+                state[name] = old + step * update
         base.apply_model_state(server.model, state)
         server.state = server.model.state_dict()
 

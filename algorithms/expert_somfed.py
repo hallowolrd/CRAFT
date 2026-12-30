@@ -4,6 +4,8 @@ Use a fixed bank of eight Switch experts. Each client runs MASS on its own
 unlabelled training inputs. One slot across blocks represents one feature
 extractor. Text uses cyclic shifts instead of image rotation. Peer hiring
 is simulated by the server, with no blockchain or variable-size bank.
+Each user keeps a private gate. A pooled gate is used only for global
+evaluation. The shared Switch backbone and head retain sample weighting.
 """
 
 from itertools import product
@@ -268,10 +270,11 @@ def pretrain(layer, pooled, rng):
 
 
 def fit_router(layer, features, splits, mapping):
-    """Sec. 3.2.4: centroid labels first, then confident training examples."""
+    """Fit on centroid labels, then confident examples. Return the number used."""
     pairs = [(pair, expert) for pair, expert in zip(splits, mapping.tolist()) if expert >= 0]
     if not pairs:
-        return
+        return 0
+    used = 0
     device = features.device
     optimizer = torch.optim.Adam(layer.router.parameters(), lr=1e-4)
     for part in (1, 0):
@@ -286,13 +289,16 @@ def fit_router(layer, features, splits, mapping):
         optimizer.zero_grad(set_to_none=True)
         F.cross_entropy(logits, target).backward()
         optimizer.step()
+        used += target.numel()
     optimizer.zero_grad(set_to_none=True)
+    return used
 
 
 class SOMClients(base.Clients):
-    def __init__(self, cfg, dataset):
+    def __init__(self, cfg, dataset, algorithm):
         super().__init__(cfg, dataset)
         self.local_policy = self
+        self.algorithm = algorithm
 
     def local_update(self, model_server, selected_clients, round_t):
         self.pending = iter(map(int, selected_clients))
@@ -310,9 +316,14 @@ class SOMClients(base.Clients):
 
     def finish_client(self, model, client_i, res_clients):
         res_clients.setdefault("pretrained", {})[client_i] = self.pretrained
+        res_clients.setdefault("router_examples", {})[client_i] = self.router_examples
 
     def begin_client(self, model):
         cid = next(self.pending)
+        # Restore the user's gate before even the first pretext forward.
+        # The global evaluation gate is never a local training initializer.
+        self.algorithm.restore_routers(model, cid)
+        self.router_examples = {}
         rng = torch.Generator().manual_seed(self.cfg.seed + self.round * self.cfg.m + cid)
         local = base.DatasetSplit(self.datasets, cid)
         # Limit the auxiliary search cost, never truncate the downstream loader.
@@ -339,8 +350,8 @@ class SOMClients(base.Clients):
             splits = cluster_splits(features, self.cfg.num_classes, rng)
             if splits:
                 mapping = mass(features, splits, self.cfg.somfed_trials, rng)
-                for layer, bank in zip(layers, banks):
-                    fit_router(layer, bank, splits, mapping)
+                for i, layer, bank in zip(self.algorithm.blocks, layers, banks, strict=True):
+                    self.router_examples[i] = fit_router(layer, bank, splits, mapping)
         finally:
             for layer in layers:
                 layer.capture = None
@@ -367,12 +378,44 @@ class ExpertSOMFed(base.Aggregator):
         cfg.somfed_trials = 10
         cfg.somfed_probe_limit = 128
         cfg.somfed_pretext = "cyclic_shift" if cfg.dataset in base.TEXT_LENGTHS else "rotation"
+        cfg.somfed_shared_rule = "sample_weighted_backbone_and_head_private_gates"
+        cfg.somfed_eval_gate = "latest_fitted_gates_by_pseudo_label_count"
         self.blocks = []
         for i, block in enumerate(model.blocks):
             if isinstance(block.ffn, base.MoEFFN):
                 self.blocks.append(i)
                 block.ffn = HardGateFFN(block.ffn)
         model.register_forward_pre_hook(set_lengths)
+        self.initial = {}
+        self.private = {i: {} for i in self.blocks}
+        self.support = {i: {} for i in self.blocks}
+        for i in self.blocks:
+            router = model.blocks[i].ffn.router
+            self.initial[i] = {f"blocks.{i}.ffn.router.{k}": v.detach().to("cpu", copy=True)
+                               for k, v in router.state_dict().items()}
+
+    def restore_routers(self, model, cid):
+        local = {}
+        for i in self.blocks:
+            local.update(self.private[i].get(cid, self.initial[i]))
+        base.apply_model_state(model, local)
+
+    def evaluation_gate(self, i, res_clients):
+        # The paper has personalized gates, not a single test gate. For this
+        # global metric, pool the latest fitted copy from each user. A failed
+        # MASS selection neither overwrites a private gate nor adds a vote.
+        gates, support = self.private[i], self.support[i]
+        changed = False
+        for cid in res_clients["selected_clients"]:
+            used = res_clients["router_examples"][cid].get(i, 0)
+            if used:
+                upload = res_clients["models"][cid]
+                gates[cid] = {k: upload[k].detach().to("cpu", copy=True) for k in self.initial[i]}
+                support[cid] = used
+                changed = True
+        if not changed:
+            return {}
+        return base.sample_weighted_fedavg_state(self.initial[i], gates, list(gates), support, 1.0)
 
     @torch.no_grad()
     def aggregate(self, server, res_clients):
@@ -380,8 +423,9 @@ class ExpertSOMFed(base.Aggregator):
         current = server.model.state_dict()
         state = base.sample_weighted_fedavg_state(
             current, models, ids, self.cfg.sample_weights, self.shared_step_size,
-            skip_names={k for k in current if ".experts." in k})
+            skip_names={k for k in current if ".experts." in k or ".ffn.router." in k})
         for i in self.blocks:
+            state.update(self.evaluation_gate(i, res_clients))
             prefix = f"blocks.{i}.ffn.experts."
             experts = server.model.blocks[i].ffn.experts
             fields = list(experts[0].state_dict())
@@ -418,7 +462,7 @@ def main():
     dataset = base.init_dataset(cfg)
     server = base.Server(cfg, build_aggregator)
     server.state = server.model.state_dict()
-    clients = SOMClients(cfg, dataset)
+    clients = SOMClients(cfg, dataset, server.algorithm)
     base.FL_train(cfg, server, clients, dataset)
     return 0
 

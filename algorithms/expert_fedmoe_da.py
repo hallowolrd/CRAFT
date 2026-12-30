@@ -1,8 +1,9 @@
 """FedMoE-DA (Algorithm 1, Eqs. 8-11) with partial participation.
 
 Simulate peer exchange with a CPU bank of the latest available client
-experts. Only the shared backbone is broadcast. The global test model uses
-a sample-weighted readout of participating clients' private MoE layers.
+experts. The shared feature extractor uses Eq. 5 over participating clients.
+The single classifier and the evaluation view of private MoE layers use
+sample weights for this project's global classification task.
 """
 
 import math
@@ -61,6 +62,7 @@ class ExpertFedMoEDA(base.Aggregator):
         super().__init__(cfg, model)
         self.shared_step_size = base.shared_step(cfg)
         self.expert_step_size = float(cfg.server_lr)
+        cfg.fedmoe_da_shared_rule = "uniform_encoder_sample_weighted_head"
         self.neighbors = int(getattr(cfg, "fedmoe_da_neighbors", 5))
         self.temperature = float(getattr(cfg, "fedmoe_da_temperature", 1.0))
         self.interval = int(getattr(cfg, "fedmoe_da_interval", 5))
@@ -74,6 +76,7 @@ class ExpertFedMoEDA(base.Aggregator):
         prefixes = tuple(name + "." for name in self.layers)
         self.initial = {k: v.detach().to("cpu", copy=True)
                         for k, v in model.state_dict().items() if k.startswith(prefixes)}
+        self.head_names = {k for k in model.state_dict() if k.startswith("head.")}
         self.private = {}
         self.order = {}
         self.matrix = {}
@@ -112,9 +115,14 @@ class ExpertFedMoEDA(base.Aggregator):
     def aggregate(self, server, res_clients):
         ids, models = res_clients["selected_clients"], res_clients["models"]
         current = server.model.state_dict()
+        # Only the shared encoder represents Theta in Eq. 5. N is the
+        # number participating this round, independent of their data sizes.
         state = base.sample_weighted_fedavg_state(
-            current, models, ids, self.cfg.sample_weights, self.shared_step_size,
-            skip_names=set(self.initial))
+            current, models, ids, [1.0] * self.cfg.m, self.shared_step_size,
+            skip_names=self.head_names.union(self.initial))
+        head = {k: current[k] for k in self.head_names}
+        state.update(base.sample_weighted_fedavg_state(
+            head, models, ids, self.cfg.sample_weights, self.shared_step_size))
         for cid in ids:
             self.private[cid] = {k: models[cid][k].detach().to("cpu", copy=True) for k in self.initial}
         merged = {cid: self.private[cid].copy() for cid in ids}
