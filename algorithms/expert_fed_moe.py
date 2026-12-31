@@ -1,8 +1,8 @@
 """Fed-MoE (IJCAI 2025, Algorithm 1) on a shared Switch backbone.
 
 Each client trains a single local FFN per sparse block. The server has one
-main and seven routed FFNs per block. The single shared backbone and head
-follow the main expert's update. Only FFNs have separate routed copies.
+main and seven routed FFNs per block. The shared backbone and head use
+sample-weighted FedAvg. Only the FFNs use the expert moving averages.
 """
 
 import copy
@@ -72,7 +72,7 @@ def set_lengths(model, args):
 class ServerMoE(base.MoEFFN):
     """A private client FFN, a dense server gate fit, or top-1 + main inference."""
 
-    def __init__(self, layer):
+    def __init__(self, layer, alpha_init=0.5):
         d, n = layer.router.in_features, layer.num_experts
         # Retain the initialized bank and the base layer's diagnostic fields.
         with torch.device("meta"):
@@ -82,7 +82,7 @@ class ServerMoE(base.MoEFFN):
         if n < 2:
             raise ValueError("Fed-MoE requires one main and at least one routed expert")
         self.router = nn.Linear(d, n - 1, bias=not self.switch).to(layer.router.weight)
-        self.alpha = nn.Parameter(layer.router.weight.new_tensor(0.9))
+        self.alpha = nn.Parameter(layer.router.weight.new_tensor(alpha_init))
         self.client = self.dense = False
         self.lengths = self.response = None
 
@@ -156,25 +156,33 @@ class ExpertFedMoE(base.Aggregator):
     def __init__(self, cfg, model, reference):
         super().__init__(cfg, model)
         cfg.fed_moe_lambda = float(getattr(cfg, "fed_moe_lambda", 0.1))
-        self.shared_step_size = self.expert_step_size = cfg.fed_moe_lambda
-        cfg.fed_moe_inner = int(getattr(cfg, "fed_moe_inner",
-                                        1 if cfg.dataset in base.TEXT_LENGTHS else 5))
-        if not 0 < self.expert_step_size < 1 or cfg.fed_moe_inner < 1:
-            raise ValueError("Require 0 < fed_moe_lambda < 1 and fed_moe_inner >= 1")
-        cfg.fed_moe_shared_rule = "uniform_main_ema_per_inner_step"
-        cfg.fed_moe_shared_round_mix = 1 - (1 - self.shared_step_size) ** cfg.fed_moe_inner
+        self.shared_step_size = base.shared_step(cfg)
+        self.expert_step_size = cfg.fed_moe_lambda
+        cfg.fed_moe_inner = 1  # One expert update per round, independent of gate epochs.
+        cfg.fed_moe_shared_rule = "sample_weighted_fedavg_before_routing"
+        cfg.fed_moe_shared_round_mix = self.shared_step_size
+        cfg.fed_moe_alpha_init = float(getattr(cfg, "fed_moe_alpha_init", 0.5))
+        cfg.fed_moe_alpha_lr = float(getattr(cfg, "fed_moe_alpha_lr", 1e-5))
+        cfg.fed_moe_gate_lr = float(getattr(cfg, "fed_moe_gate_lr", 1e-4))
+        cfg.fed_moe_gate_bs = int(getattr(cfg, "fed_moe_gate_bs", 16))
+        cfg.fed_moe_gate_epochs = int(getattr(cfg, "fed_moe_gate_epochs", 2))
+        if not 0 < self.expert_step_size < 1 or not 0 <= cfg.fed_moe_alpha_init <= 1:
+            raise ValueError("Require 0 < fed_moe_lambda < 1 and 0 <= fed_moe_alpha_init <= 1")
+        if cfg.fed_moe_gate_bs < 1 or cfg.fed_moe_gate_epochs < 1:
+            raise ValueError("Fed-MoE gate batch size and epochs must be positive")
+        self.gate_rng = torch.Generator().manual_seed(cfg.seed)
         self.reference = [base.move_batch_to_device(b, cfg.device) for b in reference]
         self.personal = {}
         self.layers = {}
         for i, block in enumerate(model.blocks):
             if isinstance(block.ffn, base.MoEFFN):
-                block.ffn = ServerMoE(block.ffn)
+                block.ffn = ServerMoE(block.ffn, cfg.fed_moe_alpha_init)
                 self.layers[f"blocks.{i}.ffn"] = block.ffn
         model.register_forward_pre_hook(set_lengths)
         self.optimizer = torch.optim.Adam([
             {"params": [p for layer in self.layers.values() for p in layer.router.parameters()],
-             "lr": 1e-4},
-            {"params": [layer.alpha for layer in self.layers.values()], "lr": 5e-7},
+             "lr": cfg.fed_moe_gate_lr},
+            {"params": [layer.alpha for layer in self.layers.values()], "lr": cfg.fed_moe_alpha_lr},
         ])
 
     @torch.no_grad()
@@ -210,10 +218,19 @@ class ExpertFedMoE(base.Aggregator):
                 for expert, target in zip(layer.experts, targets):
                     expert.state_dict()[field].lerp_(target, self.expert_step_size)
 
+    def gate_batches(self):
+        # Shuffle only the gate training views. Client confidences and server
+        # responses must keep the same reference order for Eq. 4.
+        for _ in range(self.cfg.fed_moe_gate_epochs):
+            for x, y in self.reference:
+                order = torch.randperm(len(y), generator=self.gate_rng).to(y.device)
+                for idx in order.split(self.cfg.fed_moe_gate_bs):
+                    yield x.index_select(0, idx), y.index_select(0, idx)
+
     @torch.enable_grad()
     def fit_gate(self, model):
         # Eq. 9: freeze shared parameters and all expert weights on the server.
-        for x, y in self.reference:
+        for x, y in self.gate_batches():
             self.optimizer.zero_grad(set_to_none=True)
             predictions = model(x)
             entropy = []
@@ -248,12 +265,13 @@ class ExpertFedMoE(base.Aggregator):
         ids, models = res_clients["selected_clients"], res_clients["models"]
         uploads = [models[cid] for cid in ids]
         confidence = self.confidences(model, uploads)
-        # Eq. 6 uses the arithmetic mean of participating models. Compute
-        # this fixed target once, excluding the server gate, alpha and FFNs.
+        # Compute server responses on the updated backbone. Exclude entire
+        # sparse FFNs, including their server-only routers and mixing weights.
         prefixes = tuple(key + "." for key in self.layers)
         shared = {k: v for k, v in model.state_dict().items()
                   if v.is_floating_point() and not k.startswith(prefixes)}
-        target = base.sample_weighted_fedavg_state(shared, models, ids, [1.0] * self.cfg.m, 1.0)
+        base.apply_model_state(model, base.sample_weighted_fedavg_state(
+            shared, models, ids, self.cfg.sample_weights, self.shared_step_size))
         flags = [p.requires_grad for p in model.parameters()]
         training = model.training
         try:
@@ -262,13 +280,8 @@ class ExpertFedMoE(base.Aggregator):
                 layer.dense = True
                 layer.router.requires_grad_(True)
                 layer.alpha.requires_grad_(True)
-            for _ in range(self.cfg.fed_moe_inner):
-                # Compute both updates from the same pre-update server model.
-                correlations = self.correlations(model, confidence)
-                for name, value in shared.items():
-                    value.lerp_(target[name], self.shared_step_size)
-                self.move_experts(correlations, uploads)
-                self.fit_gate(model)
+            self.move_experts(self.correlations(model, confidence), uploads)
+            self.fit_gate(model)
             self.synchronize(ids, uploads, self.correlations(model, confidence))
         finally:
             self.optimizer.zero_grad(set_to_none=True)
