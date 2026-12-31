@@ -1,11 +1,11 @@
-"""FedMoE-DA (Algorithm 1, Eqs. 8-11) with partial participation.
+"""FedMoE-DA adapted to partial participation and single-model evaluation.
 
-Simulate peer exchange with a CPU bank of the latest available client
-experts. The shared feature extractor uses Eq. 5 over participating clients.
-The single classifier and the evaluation view of private MoE layers use
-sample weights for this project's global classification task.
+Each client owns its router and experts. Peer exchange uses only this round's
+active external experts. The shared encoder and head use sample-weighted FedAvg.
+Only the evaluation view of the private layers is smoothed across rounds.
 """
 
+import logging
 import math
 
 import torch
@@ -17,15 +17,19 @@ import base
 ALGORITHM_NAME = "expert_fedmoe_da"
 
 
-def mixing_matrix(proxies, neighbors, temperature):
-    """One target per client/expert, self plus P nearest proxies (keep ties)."""
-    rows = F.normalize(proxies.float(), dim=1)
+def mixing_matrix(proxies, active, neighbors, temperature):
+    """Rows are targets, columns are sources, ordered by client then expert."""
+    clients, experts, _ = proxies.shape
+    rows = F.normalize(proxies.flatten(0, 1).float(), dim=1)
     scores = (rows @ rows.T).clamp_(-1, 1)
+    owner = torch.arange(clients, device=rows.device).repeat_interleave(experts)
+    scores.masked_fill_(owner[:, None] == owner[None, :], -torch.inf)
+    scores.masked_fill_(~active.reshape(1, -1), -torch.inf)
+    # Bound the number of peers even when identical initial proxies tie.
+    order = scores.argsort(dim=1, descending=True, stable=True)
+    scores.scatter_(1, order[:, neighbors:], -torch.inf)
+    # Always keep self, including when no external expert was dispatched.
     scores.fill_diagonal_(1.0)
-    if neighbors == 0:
-        return torch.eye(len(rows), device=scores.device)
-    cutoff = scores.topk(min(neighbors + 1, len(rows)), dim=1).values[:, -1:]
-    scores.masked_fill_(scores < cutoff, -torch.inf)
     return ((scores - 1.0) / temperature).softmax(1)
 
 
@@ -37,7 +41,6 @@ class PrivateClients(base.Clients):
 
     def local_update(self, model_server, selected_clients, round_t):
         self.pending = iter(map(int, selected_clients))
-        self.round = round_t
         return super().local_update(model_server, selected_clients, round_t)
 
     def prepare_round(self, model_server):
@@ -58,88 +61,100 @@ class PrivateClients(base.Clients):
 
 
 class ExpertFedMoEDA(base.Aggregator):
+    requires_activation_counts = True
+
     def __init__(self, cfg, model):
         super().__init__(cfg, model)
         self.shared_step_size = base.shared_step(cfg)
         self.expert_step_size = float(cfg.server_lr)
-        cfg.fedmoe_da_shared_rule = "uniform_encoder_sample_weighted_head"
         self.neighbors = int(getattr(cfg, "fedmoe_da_neighbors", 5))
         self.temperature = float(getattr(cfg, "fedmoe_da_temperature", 1.0))
-        self.interval = int(getattr(cfg, "fedmoe_da_interval", 5))
-        if self.neighbors < 0 or not (0 < self.temperature < math.inf) or self.interval < 1:
-            raise ValueError("FedMoE-DA needs P >= 0, finite temperature > 0 and I >= 1")
+        self.eval_beta = float(getattr(cfg, "fedmoe_da_eval_beta", 0.2))
+        if self.neighbors < 0 or not 0 < self.temperature < math.inf:
+            raise ValueError("FedMoE-DA needs P >= 0 and finite temperature > 0")
+        if not 0 < self.eval_beta <= 1:
+            raise ValueError("Require 0 < fedmoe_da_eval_beta <= 1")
+        cfg.fedmoe_da_shared_rule = "sample_weighted_encoder_and_head"
         cfg.fedmoe_da_neighbors = self.neighbors
         cfg.fedmoe_da_temperature = self.temperature
-        cfg.fedmoe_da_interval = self.interval
+        cfg.fedmoe_da_interval = 1  # A new participant set needs a new matrix.
+        cfg.fedmoe_da_eval_beta = self.eval_beta
+        cfg.fedmoe_da_log_raw = bool(getattr(cfg, "fedmoe_da_log_raw", True))
         self.layers = {name: list(layer.experts[0].state_dict())
                        for name, layer in model.named_modules() if isinstance(layer, base.MoEFFN)}
         prefixes = tuple(name + "." for name in self.layers)
         self.initial = {k: v.detach().to("cpu", copy=True)
                         for k, v in model.state_dict().items() if k.startswith(prefixes)}
-        self.head_names = {k for k in model.state_dict() if k.startswith("head.")}
         self.private = {}
-        self.order = {}
-        self.matrix = {}
-        self.round = 0
+        self.raw_readout = {}
 
-    def refresh(self):
-        # Client identities, not participation order, determine the row mapping.
-        self.order = {cid: k for k, cid in enumerate(sorted(self.private))}
-        for name in self.layers:
-            proxies = torch.cat([self.private[c][name + ".router.weight"] for c in self.order])
-            self.matrix[name] = mixing_matrix(proxies, self.neighbors, self.temperature)
-
-    def exchange(self, name, fields, ids, merged):
-        # A new participant keeps its own copy until included in a refresh.
-        targets = [cid for cid in ids if cid in self.order]
-        if not targets or not self.neighbors:
+    def exchange(self, name, fields, ids, merged, counts):
+        if not self.neighbors or len(ids) < 2:
             return
-        n = self.cfg.num_experts
-        rows = [self.order[cid] * n + e for cid in targets for e in range(n)]
-        weights = self.matrix[name][rows]
-        # Fetch only requested slots from a common pre-merge snapshot.
-        sources = weights.any(0).nonzero().flatten()
-        peers = list(self.order)
-        slots = [(peers[k // n], k % n) for k in sources.tolist()]
-        weights = weights[:, sources].to(self.cfg.device)
+        block = int(name.split(".")[1])
+        proxies = torch.stack([merged[cid][name + ".router.weight"] for cid in ids])
+        active = torch.tensor([counts[cid][block] for cid in ids], device=proxies.device) > 0
+        weights = mixing_matrix(proxies, active, self.neighbors, self.temperature)
+        # All targets use the same pre-exchange snapshot for each tensor.
         for field in fields:
-            keys = [f"{name}.experts.{e}.{field}" for e in range(n)]
-            values = torch.stack([self.private[cid][keys[e]] for cid, e in slots])
-            mixed = (weights @ values.flatten(1).to(weights)).cpu().view(-1, *values.shape[1:])
-            for i, cid in enumerate(targets):
-                for e, key in enumerate(keys):
-                    local = self.private[cid][key]
-                    merged[cid][key] = local.lerp(mixed[i * n + e].to(local), self.expert_step_size)
+            slots = [(cid, f"{name}.experts.{e}.{field}")
+                     for cid in ids for e in range(self.cfg.num_experts)]
+            local = torch.stack([merged[cid][key] for cid, key in slots])
+            mixed = (weights @ local.flatten(1).float()).view_as(local)
+            local.lerp_(mixed.to(local), self.expert_step_size)
+            for (cid, key), value in zip(slots, local, strict=True):
+                merged[cid][key] = value
 
     @torch.no_grad()
     def aggregate(self, server, res_clients):
         ids, models = res_clients["selected_clients"], res_clients["models"]
         current = server.model.state_dict()
-        # Only the shared encoder represents Theta in Eq. 5. N is the
-        # number participating this round, independent of their data sizes.
+        shared = {k: v for k, v in current.items() if k not in self.initial}
         state = base.sample_weighted_fedavg_state(
-            current, models, ids, [1.0] * self.cfg.m, self.shared_step_size,
-            skip_names=self.head_names.union(self.initial))
-        head = {k: current[k] for k in self.head_names}
-        state.update(base.sample_weighted_fedavg_state(
-            head, models, ids, self.cfg.sample_weights, self.shared_step_size))
-        for cid in ids:
-            self.private[cid] = {k: models[cid][k].detach().to("cpu", copy=True) for k in self.initial}
-        merged = {cid: self.private[cid].copy() for cid in ids}
-        for name, fields in self.layers.items():
-            self.exchange(name, fields, ids, merged)
-        self.private.update(merged)
-        # Algorithm 1 uses the previous A for this exchange, then publishes A.
-        if self.round % self.interval == 0:
-            self.refresh()
-        self.round += 1
+            shared, models, ids, self.cfg.sample_weights, self.shared_step_size)
 
-        # Evaluation only. PrivateClients replaces this view before SGD.
-        readout = base.sample_weighted_fedavg_state(
-            {k: current[k].cpu() for k in self.initial}, merged, ids, self.cfg.sample_weights, 1.0)
-        state.update(readout)
+        # Historical copies are only used by their owner at the start of SGD.
+        # Sort client IDs to break similarity ties independently of upload order.
+        peers = sorted(ids)
+        merged = {cid: {k: models[cid][k] for k in self.initial} for cid in peers}
+        for name, fields in self.layers.items():
+            self.exchange(name, fields, peers, merged, res_clients["expert_token_counts"])
+        for cid in peers:
+            self.private[cid] = {k: v.detach().to("cpu", copy=True) for k, v in merged[cid].items()}
+
+        # PrivateClients replaces all of these tensors before local training.
+        previous = {k: current[k] for k in self.initial}
+        self.raw_readout = base.sample_weighted_fedavg_state(
+            previous, merged, ids, self.cfg.sample_weights, 1.0)
+        state.update({k: previous[k].lerp(v, self.eval_beta) for k, v in self.raw_readout.items()})
         base.apply_model_state(server.model, state)
         server.state = server.model.state_dict()
+
+
+class FedMoEDAServer(base.Server):
+    """Keep the unsmoothed comparison in summary.json without changing base.py."""
+
+    def aggregate(self, res_clients):
+        super().aggregate(res_clients)
+        if not self.cfg.fedmoe_da_log_raw:
+            return
+        history = self.run_diagnostics.setdefault("fedmoe_da_raw", [])
+        raw = self.algorithm.raw_readout
+        ema = {k: self.state[k].clone() for k in raw}
+        training = self.model.training
+        try:
+            base.apply_model_state(self.model, raw)
+            # Reuse the same deterministic test loader prepared by base.prepare.
+            metrics = base.evaluate_server_test(
+                self.cfg, self, None, logging.getLogger(__name__), phase="raw", round_t=len(history))
+        finally:
+            base.apply_model_state(self.model, ema)
+            self.model.train(training)
+        history.append({
+            "round_id": len(history),
+            "test_acc": 100.0 * metrics["acc"] if math.isfinite(metrics["acc"]) else None,
+            "test_loss": metrics["loss"] if math.isfinite(metrics["loss"]) else None,
+        })
 
 
 def build_aggregator(cfg, model):
@@ -151,8 +166,7 @@ def main():
     base.set_seed(cfg.seed)
     base.select_device(cfg)
     dataset = base.init_dataset(cfg)
-    server = base.Server(cfg, build_aggregator)
-    server.state = server.model.state_dict()
+    server = FedMoEDAServer(cfg, build_aggregator)
     clients = PrivateClients(cfg, dataset, server.algorithm)
     base.FL_train(cfg, server, clients, dataset)
     return 0
